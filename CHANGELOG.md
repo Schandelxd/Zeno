@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.6 (2026-11-28)
+- Added automatic WinHTTP download + SHA-256 verification of the official WinDivert 2.2.2 release (`WinDivert-2.2.2-A.zip`) when driver files are not embedded at build time.
+- Added `.github/workflows/release.yml` to build and publish `Zeno-Setup.exe` and `Zeno-Setup-Offline.exe` with `WinDivert.dll` and `WinDivert64.sys` embedded on `windows-latest`.
+- Added Sidestep inspiration attribution to `README.md`.
+
 ## v0.2.5 (2026-11-28)
 - Embedded WinDivert driver handling directly in `build.rs` and `setup_main.rs` (no download URL dependency for the driver) with LGPLv3 source-offer documentation in `vendor/README.md`.
 - Added post-install hash verification of all installed files before showing Finished, plus plain user-facing error messages (exact URLs/HTTP codes logged only to `%LOCALAPPDATA%\Zeno\setup.log`).

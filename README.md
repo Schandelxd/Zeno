@@ -2,6 +2,8 @@
 
 A tiny, fast, self-contained Windows x64 application written in Rust that gets HTTPS sites (Steam, Reddit, Instagram, GOG, Epic, etc.) past networks that filter by site name (**SNI**) in the TLS ClientHello.
 
+Direct inspiration: [Cosmic-Infinity/Sidestep](https://github.com/Cosmic-Infinity/Sidestep). Zeno is a clean-room Rust implementation built from the Sidestep behavior specification, GoodbyeDPI techniques, and WinDivert.
+
 > [!NOTE]
 > Zeno is **not** a VPN. It does not route your traffic through external servers, add encryption, or hide destination IP addresses. It only prevents network middleboxes from acting on the plaintext SNI field, and it cannot bypass IP-level blocks. Use only where lawful.
 

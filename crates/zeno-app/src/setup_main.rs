@@ -16,9 +16,14 @@ use zeno_win::{
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.2.5";
+const RELEASE_TAG: &str = "v0.2.6";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.5/Zeno.exe";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.6/Zeno.exe";
+const WINDIVERT_ZIP_URL: &str =
+    "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip";
+const WINDIVERT_ZIP_SIZE: u64 = 405137;
+const WINDIVERT_ZIP_SHA256: &str =
+    "63CB41763BB4B20F600B6DE04E991A9C2BE73279E317D4D82F237B150C5F3F15";
 
 fn setup_log_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -175,18 +180,57 @@ fn run_install_worker(
             }
         }
 
-        // Driver binaries are embedded directly in Setup and never depend on a download URL
-        if EMBEDDED_WINDIVERT_DLL.is_empty() || EMBEDDED_WINDIVERT_SYS.is_empty() {
-            log_setup("ERROR: Embedded WinDivert driver binaries are missing from this build");
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err((
-                3,
-                "Driver files are not embedded in this build. Use Zeno-Setup-Offline.exe or place Zeno-Payload.zip next to Setup.".into(),
-            ));
+        // Driver binaries: use embedded bytes if present, otherwise download official WinDivert 2.2.2 zip
+        if !EMBEDDED_WINDIVERT_DLL.is_empty() && !EMBEDDED_WINDIVERT_SYS.is_empty() {
+            on_progress("Extracting WinDivert driver…", "", 70);
+            std::fs::write(&staged_dll, EMBEDDED_WINDIVERT_DLL).map_err(|e| (4, e.to_string()))?;
+            std::fs::write(&staged_sys, EMBEDDED_WINDIVERT_SYS).map_err(|e| (4, e.to_string()))?;
+        } else {
+            on_progress("Downloading WinDivert 2.2.2…", "", 70);
+            let wd_zip = staging.join("WinDivert-2.2.2-A.zip");
+            match download_file_winhttp(
+                WINDIVERT_ZIP_URL,
+                &wd_zip,
+                WINDIVERT_ZIP_SIZE,
+                &cancel,
+                |_, _, _| {},
+            ) {
+                Ok(code) => log_setup(&format!("GET {WINDIVERT_ZIP_URL} -> HTTP {code}")),
+                Err(e) => {
+                    log_setup(&format!("GET {WINDIVERT_ZIP_URL} -> ERROR: {e}"));
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err((3, friendly_download_error(&e.to_string())));
+                }
+            }
+            if let Err(e) = verify_manifest_file(&wd_zip, WINDIVERT_ZIP_SIZE, WINDIVERT_ZIP_SHA256)
+            {
+                log_setup(&format!("Verify WinDivert zip failed: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((
+                    3,
+                    "The file didn't match the expected checksum, nothing was installed".into(),
+                ));
+            }
+            let wd_extract = staging.join("wd_extract");
+            if let Err(e) = extract_offline_payload(&wd_zip, &wd_extract) {
+                log_setup(&format!("Extract WinDivert zip failed: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((
+                    4,
+                    "Windows Security blocked WinDivert64.sys. Review it in Windows Security → Protection history, then click Retry.".into(),
+                ));
+            }
+            let x64 = wd_extract.join("WinDivert-2.2.2-A").join("x64");
+            if std::fs::copy(x64.join("WinDivert.dll"), &staged_dll).is_err()
+                || std::fs::copy(x64.join("WinDivert64.sys"), &staged_sys).is_err()
+            {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((
+                    4,
+                    "Windows Security blocked WinDivert64.sys. Review it in Windows Security → Protection history, then click Retry.".into(),
+                ));
+            }
         }
-        on_progress("Extracting WinDivert driver…", "", 70);
-        std::fs::write(&staged_dll, EMBEDDED_WINDIVERT_DLL).map_err(|e| (4, e.to_string()))?;
-        std::fs::write(&staged_sys, EMBEDDED_WINDIVERT_SYS).map_err(|e| (4, e.to_string()))?;
     }
 
     if cancel.load(Ordering::Relaxed) {

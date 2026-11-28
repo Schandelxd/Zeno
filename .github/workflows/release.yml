@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Download & verify WinDivert 2.2.2
+        run: |
+          $zip = "$env:TEMP\WinDivert-2.2.2-A.zip"
+          Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip" -OutFile $zip
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($h -ne "63CB41763BB4B20F600B6DE04E991A9C2BE73279E317D4D82F237B150C5F3F15") { throw "WinDivert hash mismatch: $h" }
+          Expand-Archive -Path $zip -DestinationPath "$env:TEMP\wd222" -Force
+          Copy-Item "$env:TEMP\wd222\WinDivert-2.2.2-A\x64\WinDivert.dll" "vendor\WinDivert.dll" -Force
+          Copy-Item "$env:TEMP\wd222\WinDivert-2.2.2-A\x64\WinDivert64.sys" "vendor\WinDivert64.sys" -Force
+
+      - name: Format, Clippy & Test
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo test --lib --workspace --locked
+
+      - name: Build Release Binaries
+        run: |
+          cargo build --release --locked -p zeno-app --bin zeno
+          $zeno = (Resolve-Path "target\release\zeno.exe").Path
+          $env:ZENO_PAYLOAD_SHA256 = (Get-FileHash $zeno -Algorithm SHA256).Hash
+          $env:ZENO_PAYLOAD_SIZE = (Get-Item $zeno).Length.ToString()
+          $env:ZENO_WINDIVERT_DLL_SHA256 = (Get-FileHash "vendor\WinDivert.dll" -Algorithm SHA256).Hash
+          $env:ZENO_WINDIVERT_SYS_SHA256 = (Get-FileHash "vendor\WinDivert64.sys" -Algorithm SHA256).Hash
+
+          cargo build --release --locked -p zeno-app --bin zeno-setup
+          Copy-Item target\release\zeno-setup.exe target\release\Zeno-Setup.exe -Force
+
+          $env:ZENO_EMBED_EXE = $zeno
+          cargo build --release --locked -p zeno-app --bin zeno-setup
+          Copy-Item target\release\zeno-setup.exe target\release\Zeno-Setup-Offline.exe -Force
+          Copy-Item target\release\zeno.exe target\release\Zeno.exe -Force
+
+          foreach ($f in @("Zeno-Setup.exe","Zeno-Setup-Offline.exe","Zeno.exe")) {
+            $h = (Get-FileHash "target\release\$f" -Algorithm SHA256).Hash
+            "$h  $f" | Out-File -Encoding ascii "target\release\$f.sha256"
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release/Zeno-Setup.exe
+            target/release/Zeno-Setup.exe.sha256
+            target/release/Zeno-Setup-Offline.exe
+            target/release/Zeno-Setup-Offline.exe.sha256
+            target/release/Zeno.exe
+            target/release/Zeno.exe.sha256
