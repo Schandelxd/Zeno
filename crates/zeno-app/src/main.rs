@@ -322,6 +322,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     sync_ui(&app, &state_mgr.borrow(), &logs_rc.borrow());
 
+    // Verify WinDivert driver files at launch (non-preview)
+    if !cfg!(feature = "preview") {
+        let vendor_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("vendor")))
+            .unwrap_or_else(|| PathBuf::from("vendor"));
+        if zeno_win::driver::resolve_vendor_files(&vendor_dir).is_err() {
+            app.set_driver_damaged(true);
+            state_mgr
+                .borrow_mut()
+                .on_error("Zeno’s driver files are missing or damaged");
+            sync_ui(&app, &state_mgr.borrow(), &logs_rc.borrow());
+        }
+    }
+
+    // Repair driver callback
+    {
+        let app_weak = app.as_weak();
+        app.on_repair_driver(move || {
+            let setup_exe = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("Zeno-Setup.exe")))
+                .filter(|p| p.exists());
+            if let Some(exe) = setup_exe {
+                let _ = std::process::Command::new(exe).arg("--repair").spawn();
+                let _ = slint::quit_event_loop();
+            } else if let Some(a) = app_weak.upgrade() {
+                a.set_status_sub(SharedString::from(
+                    "Run Zeno-Setup.exe --repair to restore missing driver files.",
+                ));
+            }
+        });
+    }
+
     // Window chrome controls
     app.on_drag_window(move || {
         drag_active_window();

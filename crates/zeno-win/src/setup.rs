@@ -83,7 +83,6 @@ impl SetupOps for WindowsSetupOps {
         run_reg(&["add", key, "/v", "UninstallString", "/d", &uninstall_cmd, "/f"])?;
         run_reg(&["add", key, "/v", "EstimatedSize", "/t", "REG_DWORD", "/d", "10000", "/f"])?;
         run_reg(&["add", key, "/v", "NoModify", "/t", "REG_DWORD", "/d", "1", "/f"])?;
-        run_reg(&["add", key, "/v", "NoRepair", "/t", "REG_DWORD", "/d", "1", "/f"])?;
         Ok(())
     }
 
@@ -417,5 +416,26 @@ mod tests {
         assert!(!fake.reg_present);
         assert!(!fake.shortcut_present);
         assert!(!fake.autostart_present);
+    }
+
+    #[test]
+    fn acceptance_missing_driver_detected_and_repaired() {
+        let dir = std::env::temp_dir().join("zeno_repair_acceptance");
+        let _ = std::fs::remove_dir_all(&dir);
+        let vendor_dir = dir.join("vendor");
+        std::fs::create_dir_all(&vendor_dir).unwrap();
+        std::fs::write(vendor_dir.join("WinDivert.dll"), b"dll-bytes").unwrap();
+        std::fs::write(vendor_dir.join("WinDivert64.sys"), b"sys-bytes").unwrap();
+        assert!(crate::driver::resolve_vendor_files(&vendor_dir).is_ok());
+
+        // Delete WinDivert64.sys and confirm friendly error message
+        std::fs::remove_file(vendor_dir.join("WinDivert64.sys")).unwrap();
+        let err = crate::driver::resolve_vendor_files(&vendor_dir).unwrap_err();
+        assert_eq!(err.to_string(), "Driver error: Zeno’s driver files are missing or damaged");
+
+        // Repair restores WinDivert64.sys and verification succeeds
+        std::fs::write(vendor_dir.join("WinDivert64.sys"), b"sys-bytes").unwrap();
+        assert!(crate::driver::resolve_vendor_files(&vendor_dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

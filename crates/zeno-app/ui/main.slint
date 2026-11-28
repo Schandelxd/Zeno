@@ -335,6 +335,7 @@ component HomeScreen inherits VerticalLayout {
     in property <string> app-state;
     in property <string> status-title;
     in property <string> status-sub;
+    in property <bool> driver-damaged;
     in property <[SiteStatus]> sites;
     in property <string> speed-state; // "idle", "running", "done", "fail"
     in property <string> speed-caption;
@@ -346,6 +347,7 @@ component HomeScreen inherits VerticalLayout {
 
     callback open-settings();
     callback toggle-bypass();
+    callback repair-driver();
     callback run-speed-test();
 
     property <bool> is-on: app-state == "on" || app-state == "unreachable";
@@ -441,6 +443,31 @@ component HomeScreen inherits VerticalLayout {
             color: Theme.muted;
             horizontal-alignment: center;
             wrap: word-wrap;
+        }
+
+        if root.driver-damaged: HorizontalLayout {
+            alignment: center;
+            padding-top: 8px;
+            Rectangle {
+                width: 96px;
+                height: 32px;
+                border-radius: 8px;
+                background: Theme.ink;
+                Text {
+                    text: "Repair";
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: Theme.btn-ink-text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    accessible-role: button;
+                    accessible-label: "Repair driver";
+                    clicked => { root.repair-driver(); }
+                    mouse-cursor: pointer;
+                }
+            }
         }
     }
 
@@ -1442,6 +1469,7 @@ export component App inherits Window {
     in-out property <string> app-state: "off";
     in-out property <string> status-title: "Off";
     in-out property <string> status-sub: "Turn on to start the bypass";
+    in-out property <bool> driver-damaged: false;
     in-out property <[SiteStatus]> sites: [];
 
     // Speed test
@@ -1485,6 +1513,7 @@ export component App inherits Window {
     callback close-window();
     callback drag-window();
     callback toggle-bypass();
+    callback repair-driver();
     callback run-speed-test();
     callback add-site(string);
     callback remove-site(int);
@@ -1512,6 +1541,7 @@ export component App inherits Window {
                 app-state: root.app-state;
                 status-title: root.status-title;
                 status-sub: root.status-sub;
+                driver-damaged: root.driver-damaged;
                 sites: root.sites;
                 speed-state: root.speed-state;
                 speed-caption: root.speed-caption;
@@ -1522,6 +1552,7 @@ export component App inherits Window {
                 speed-host: root.speed-host;
                 open-settings => { root.current-page = "settings"; }
                 toggle-bypass => { root.toggle-bypass(); }
+                repair-driver => { root.repair-driver(); }
                 run-speed-test => { root.run-speed-test(); }
             }
 

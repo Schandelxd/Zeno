@@ -45,10 +45,9 @@ pub fn resolve_vendor_files(vendor_dir: &Path) -> Result<VendorPaths> {
     let sys_path = vendor_dir.join("WinDivert64.sys");
 
     if !dll_path.exists() || !sys_path.exists() {
-        return Err(WinError::Driver(format!(
-            "WinDivert binaries not found in {}. Place WinDivert.dll and WinDivert64.sys in the vendor directory.",
-            vendor_dir.display()
-        )));
+        return Err(WinError::Driver(
+            "Zeno’s driver files are missing or damaged".into(),
+        ));
     }
 
     verify_hash(&dll_path, EXPECTED_DLL_SHA256)?;
