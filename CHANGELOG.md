@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.7 (2026-11-28)
+- Fixed TTL search getting stuck on "Finding the best settings... Testing TTL 1 to 12" by driving `on_ttl_result` across TTL 1–12 on a non-blocking background probe loop.
+- Replaced Unicode close/minimize glyphs in the custom titlebar and site rows with crisp SVG paths so no missing-glyph box renders.
+
 ## v0.2.6 (2026-11-28)
 - Added automatic WinHTTP download + SHA-256 verification of the official WinDivert 2.2.2 release (`WinDivert-2.2.2-A.zip`) when driver files are not embedded at build time.
 - Added `.github/workflows/release.yml` to build and publish `Zeno-Setup.exe` and `Zeno-Setup-Offline.exe` with `WinDivert.dll` and `WinDivert64.sys` embedded on `windows-latest`.

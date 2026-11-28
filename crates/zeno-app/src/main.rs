@@ -98,11 +98,15 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
             "Some sites still blocked".to_owned(),
             "Open Advanced to change the strategy".to_owned(),
         ),
-        AppState::Searching => (
-            "tuning",
-            "Finding the best settings…".to_owned(),
-            "Testing TTL 1 to 12".to_owned(),
-        ),
+        AppState::Searching => {
+            let ttl_sub = match mgr.ttl_search.state() {
+                zeno_core::ttl_search::TtlSearchState::Searching { ttl } => {
+                    format!("Testing TTL {ttl} of 12…")
+                }
+                _ => "Testing TTL 1 to 12…".to_owned(),
+            };
+            ("tuning", "Finding the best settings…".to_owned(), ttl_sub)
+        }
         AppState::Unreachable => (
             "unreachable",
             "Unreachable".to_owned(),
@@ -864,6 +868,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_setup_cancel(move || {
             let _ = slint::quit_event_loop();
         });
+    }
+
+    // TTL search background stepper (drives TTL 1..12 when StateManager enters Searching)
+    let ttl_timer = slint::Timer::default();
+    let ttl_probe_busy = Rc::new(AtomicBool::new(false));
+    let ttl_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<Vec<HealthCheckResult>>>>> =
+        Rc::new(RefCell::new(None));
+    {
+        let app_weak = app.as_weak();
+        let mgr = Rc::clone(&state_mgr);
+        let be = Rc::clone(&backend);
+        let logs = Rc::clone(&logs_rc);
+        let busy = Rc::clone(&ttl_probe_busy);
+        let rx_cell = Rc::clone(&ttl_rx);
+        ttl_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(150),
+            move || {
+                let Some(app) = app_weak.upgrade() else {
+                    return;
+                };
+                if !be.borrow().is_running() {
+                    busy.store(false, Ordering::SeqCst);
+                    *rx_cell.borrow_mut() = None;
+                    return;
+                }
+
+                // Check if an active probe thread finished
+                let finished_results = if let Some(ref rx) = *rx_cell.borrow() {
+                    rx.try_recv().ok()
+                } else {
+                    None
+                };
+                if let Some(results) = finished_results {
+                    *rx_cell.borrow_mut() = None;
+                    busy.store(false, Ordering::SeqCst);
+                    let mut mgr_b = mgr.borrow_mut();
+                    mgr_b.health.apply_results(&results);
+                    let overall = mgr_b.health.overall_status();
+                    if let Some(next_strat) = mgr_b.on_ttl_result(overall) {
+                        let _ = be.borrow_mut().apply(&next_strat);
+                    }
+                    let msg = match mgr_b.state {
+                        AppState::On => {
+                            if let Some(ref w) = mgr_b.warning {
+                                w.clone()
+                            } else {
+                                format!("TTL search succeeded: {:?}", mgr_b.strategy.decoy_method)
+                            }
+                        }
+                        AppState::Searching => format!("TTL probe -> {:?}, trying next", overall),
+                        _ => format!("State -> {:?}", mgr_b.state),
+                    };
+                    logs.borrow_mut().push(msg);
+                    sync_ui(&app, &mgr_b, &logs.borrow());
+                    return;
+                }
+
+                // Start next probe if Searching and not busy
+                if mgr.borrow().state == AppState::Searching && !busy.swap(true, Ordering::SeqCst) {
+                    let sites: Vec<String> = mgr
+                        .borrow()
+                        .health
+                        .sites
+                        .iter()
+                        .map(|s| s.site.clone())
+                        .collect();
+                    let (tx, rx) = std::sync::mpsc::channel::<Vec<HealthCheckResult>>();
+                    *rx_cell.borrow_mut() = Some(rx);
+                    std::thread::spawn(move || {
+                        let res: Vec<HealthCheckResult> = sites
+                            .iter()
+                            .map(|s| probe_site(s, Duration::from_secs(2)))
+                            .collect();
+                        let _ = tx.send(res);
+                    });
+                }
+            },
+        );
     }
 
     // Periodic health check timer
