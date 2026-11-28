@@ -1,10 +1,33 @@
 fn main() {
     slint_build::compile("ui/main.slint").expect("Slint compilation failed");
 
-    // On MSVC builds, embed DPI-aware + longPathAware manifest without duplicate .rsrc conflicts.
+    println!("cargo:rerun-if-changed=assets/icons/zeno.ico");
+    println!("cargo:rerun-if-changed=assets/icons/app.rc");
+
+    #[cfg(all(windows, target_env = "gnu"))]
+    {
+        let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+        let obj = format!("{out_dir}/zeno_icon.o");
+        let status = std::process::Command::new("windres")
+            .args([
+                "assets/icons/app.rc",
+                "-O",
+                "coff",
+                "-o",
+                &obj,
+            ])
+            .status();
+        if let Ok(s) = status
+            && s.success()
+        {
+            println!("cargo:rustc-link-arg-bins={obj}");
+        }
+    }
+
     #[cfg(all(windows, target_env = "msvc"))]
     {
         let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/icons/zeno.ico");
         res.set_manifest(
             r#"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
