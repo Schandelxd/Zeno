@@ -1,7 +1,8 @@
 import { LineEdit, ScrollView, CheckBox } from "std-widgets.slint";
 import { Theme } from "tokens.slint";
+import { SetupApp } from "setup.slint";
 
-export { Theme }
+export { Theme, SetupApp }
 
 export struct SiteStatus {
     name: string,
@@ -621,6 +622,7 @@ component SettingsScreen inherits VerticalLayout {
     in-out property <bool> autostart;
     in-out property <bool> auto-enable;
     in-out property <bool> start-minimized;
+    in-out property <bool> close-to-tray;
     in-out property <int> appearance-idx; // 0=System, 1=Light, 2=Dark
     in-out property <int> interval-idx; // 0=30s, 1=90s, 2=5min
 
@@ -699,6 +701,19 @@ component SettingsScreen inherits VerticalLayout {
                         Text { text: "Start minimized to tray"; font-size: 15px; font-weight: 500; color: Theme.ink; vertical-alignment: center; }
                         ToggleSwitch {
                             checked <=> root.start-minimized;
+                            toggled => { root.settings-changed(); }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    HorizontalLayout {
+                        padding: 14px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        alignment: space-between;
+
+                        Text { text: "Keep running in the system tray when I close the window"; font-size: 14px; font-weight: 500; color: Theme.ink; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+                        ToggleSwitch {
+                            checked <=> root.close-to-tray;
                             toggled => { root.settings-changed(); }
                         }
                     }
@@ -1443,6 +1458,7 @@ export component App inherits Window {
     in-out property <bool> autostart: false;
     in-out property <bool> auto-enable: false;
     in-out property <bool> start-minimized: false;
+    in-out property <bool> close-to-tray: true;
     in-out property <int> appearance-idx: 0;
     in-out property <int> interval-idx: 1;
     in-out property <int> strategy-mode-idx: 0;
@@ -1514,6 +1530,7 @@ export component App inherits Window {
                 autostart <=> root.autostart;
                 auto-enable <=> root.auto-enable;
                 start-minimized <=> root.start-minimized;
+                close-to-tray <=> root.close-to-tray;
                 appearance-idx <=> root.appearance-idx;
                 interval-idx <=> root.interval-idx;
                 back => { root.current-page = "home"; }

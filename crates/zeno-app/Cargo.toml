@@ -11,6 +11,10 @@ default-run = "zeno"
 name = "zeno"
 path = "src/main.rs"
 
+[[bin]]
+name = "zeno-setup"
+path = "src/setup_main.rs"
+
 [features]
 default = []
 preview = []

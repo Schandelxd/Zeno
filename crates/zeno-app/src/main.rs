@@ -21,8 +21,9 @@ use zeno_core::strategy::{DecoyMethod, Strategy};
 use zeno_win::driver::stop_windivert_service;
 use zeno_win::setup::{WindowsSetupOps, install_atomic, uninstall_atomic};
 use zeno_win::{
-    InstallRequest, SingleInstanceGuard, WinDivertBackend, is_user_admin, relaunch_elevated,
-    run_https_speed_test,
+    InstallRequest, SingleInstanceGuard, TrayEvent, TrayHandle, WinDivertBackend,
+    drag_active_window, focus_existing_window, is_user_admin, is_windows_dark_theme,
+    relaunch_elevated, run_https_speed_test,
 };
 
 slint::include_modules!();
@@ -219,7 +220,7 @@ fn apply_theme(app: &App, idx: i32) {
     let dark = match idx {
         1 => false,
         2 => true,
-        _ => false, // System default fallback; light by default unless dark detected
+        _ => is_windows_dark_theme(),
     };
     app.global::<Theme>().set_dark_mode(dark);
 }
@@ -235,11 +236,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Single-instance guard (non-preview)
+    // Single-instance guard (non-preview): focus existing window if already running
     let _instance_guard = if !cfg!(feature = "preview") {
         match SingleInstanceGuard::try_acquire() {
             Ok(Some(g)) => Some(g),
-            Ok(None) => return Ok(()),
+            Ok(None) => {
+                let _ = focus_existing_window("Zeno");
+                return Ok(());
+            }
             Err(_) => None,
         }
     } else {
@@ -288,6 +292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_autostart(cfg.autostart);
     app.set_auto_enable(cfg.auto_enable_on_launch);
     app.set_start_minimized(cfg.start_minimized);
+    app.set_close_to_tray(cfg.close_to_tray);
     app.set_speed_host(SharedString::from(&cfg.speed_test_host));
     app.set_max_payload(cfg.strategy.max_payload);
     app.set_strategy_mode_idx(if cfg.strategy_auto { 0 } else { 1 });
@@ -318,6 +323,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     sync_ui(&app, &state_mgr.borrow(), &logs_rc.borrow());
 
     // Window chrome controls
+    app.on_drag_window(move || {
+        drag_active_window();
+    });
     {
         let app_weak = app.as_weak();
         app.on_minimize_window(move || {
@@ -327,10 +335,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
+        let app_weak = app.as_weak();
         let be = Rc::clone(&backend);
+        let cfg_rc = Rc::clone(&config_rc);
         app.on_close_window(move || {
+            if cfg_rc.borrow().close_to_tray
+                && let Some(a) = app_weak.upgrade()
+            {
+                let _ = a.hide();
+                return;
+            }
             let _ = be.borrow_mut().stop();
             let _ = slint::quit_event_loop();
+        });
+    }
+
+    // System tray integration
+    let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayEvent>();
+    let tray_handle = Rc::new(TrayHandle::spawn(tray_tx));
+    let tray_timer = slint::Timer::default();
+    {
+        let app_weak = app.as_weak();
+        let be = Rc::clone(&backend);
+        let th = Rc::clone(&tray_handle);
+        tray_timer.start(slint::TimerMode::Repeated, Duration::from_millis(120), move || {
+            while let Ok(ev) = tray_rx.try_recv() {
+                match ev {
+                    TrayEvent::OpenWindow => {
+                        if let Some(a) = app_weak.upgrade() {
+                            let _ = a.show();
+                            a.window().set_minimized(false);
+                        }
+                    }
+                    TrayEvent::ToggleBypass => {
+                        if let Some(a) = app_weak.upgrade() {
+                            a.invoke_toggle_bypass();
+                            th.set_active(be.borrow().is_running());
+                        }
+                    }
+                    TrayEvent::Quit => {
+                        let _ = be.borrow_mut().stop();
+                        let _ = slint::quit_event_loop();
+                    }
+                }
+            }
+            th.set_active(be.borrow().is_running());
         });
     }
 
@@ -573,6 +622,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg_b.autostart = app.get_autostart() && matches!(cfg_b.install_mode, InstallMode::Installed { .. });
             cfg_b.auto_enable_on_launch = app.get_auto_enable();
             cfg_b.start_minimized = app.get_start_minimized();
+            cfg_b.close_to_tray = app.get_close_to_tray();
             cfg_b.theme = match app.get_appearance_idx() {
                 1 => CfgTheme::Light,
                 2 => CfgTheme::Dark,
@@ -696,6 +746,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let req = InstallRequest {
                     target_dir: target.clone(),
                     source_exe: exe.clone(),
+                    create_desktop_shortcut: true,
                     create_shortcut: app.get_create_shortcut(),
                     enable_autostart: app.get_enable_autostart(),
                     version: "0.1.0".to_owned(),

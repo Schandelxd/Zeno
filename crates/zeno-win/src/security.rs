@@ -13,6 +13,10 @@ pub fn is_safe_install_path(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return Err(WinError::Driver("Install path must be absolute".into()));
     }
+    let lower = raw.to_ascii_lowercase();
+    if lower == r"c:\windows" || lower.starts_with(r"c:\windows\") {
+        return Err(WinError::Driver("Cannot install into a Windows system folder".into()));
+    }
 
     #[cfg(windows)]
     {

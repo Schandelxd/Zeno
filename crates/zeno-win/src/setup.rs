@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub struct InstallRequest {
     pub target_dir: PathBuf,
     pub source_exe: PathBuf,
+    pub create_desktop_shortcut: bool,
     pub create_shortcut: bool,
     pub enable_autostart: bool,
     pub version: String,
@@ -22,6 +23,7 @@ pub trait SetupOps {
     fn register_uninstall(&mut self, req: &InstallRequest) -> Result<()>;
     fn unregister_uninstall(&mut self) -> Result<()>;
     fn create_shortcut(&mut self, exe_path: &Path) -> Result<()>;
+    fn create_desktop_shortcut(&mut self, exe_path: &Path) -> Result<()>;
     fn remove_shortcut(&mut self) -> Result<()>;
     fn create_autostart_task(&mut self, exe_path: &Path) -> Result<()>;
     fn remove_autostart_task(&mut self) -> Result<()>;
@@ -63,10 +65,12 @@ impl SetupOps for WindowsSetupOps {
     fn register_uninstall(&mut self, req: &InstallRequest) -> Result<()> {
         let exe_path = req.target_dir.join("Zeno.exe");
         let uninstall_cmd = format!("\"{}\" --uninstall", exe_path.display());
+        let icon_loc = format!("{},0", exe_path.display());
         let key = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zeno";
         run_reg(&["add", key, "/v", "DisplayName", "/d", "Zeno", "/f"])?;
         run_reg(&["add", key, "/v", "DisplayVersion", "/d", &req.version, "/f"])?;
         run_reg(&["add", key, "/v", "Publisher", "/d", "Zeno", "/f"])?;
+        run_reg(&["add", key, "/v", "DisplayIcon", "/d", &icon_loc, "/f"])?;
         run_reg(&[
             "add",
             key,
@@ -78,6 +82,8 @@ impl SetupOps for WindowsSetupOps {
         ])?;
         run_reg(&["add", key, "/v", "UninstallString", "/d", &uninstall_cmd, "/f"])?;
         run_reg(&["add", key, "/v", "EstimatedSize", "/t", "REG_DWORD", "/d", "10000", "/f"])?;
+        run_reg(&["add", key, "/v", "NoModify", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+        run_reg(&["add", key, "/v", "NoRepair", "/t", "REG_DWORD", "/d", "1", "/f"])?;
         Ok(())
     }
 
@@ -101,12 +107,16 @@ impl SetupOps for WindowsSetupOps {
             .join("Microsoft")
             .join("Windows")
             .join("Start Menu")
-            .join("Programs");
+            .join("Programs")
+            .join("Zeno");
+        std::fs::create_dir_all(&lnk_dir)?;
         let lnk = lnk_dir.join("Zeno.lnk");
         let lnk_esc = lnk.to_string_lossy().replace('\'', "''");
         let exe_esc = exe_path.to_string_lossy().replace('\'', "''");
+        // Set shortcut target, icon, and AppUserModelID for Windows Search & taskbar grouping
         let ps = format!(
-            "$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk_esc}');$s.TargetPath='{exe_esc}';$s.Save()"
+            "$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk_esc}');\
+             $s.TargetPath='{exe_esc}';$s.IconLocation='{exe_esc},0';$s.Description='Zeno SNI Bypass';$s.Save();"
         );
         let status = std::process::Command::new("powershell")
             .creation_flags(CREATE_NO_WINDOW)
@@ -118,15 +128,27 @@ impl SetupOps for WindowsSetupOps {
         Ok(())
     }
 
+    fn create_desktop_shortcut(&mut self, exe_path: &Path) -> Result<()> {
+        create_desktop_shortcut_file(exe_path)
+    }
+
     fn remove_shortcut(&mut self) -> Result<()> {
         if let Some(program_data) = std::env::var_os("ProgramData") {
-            let lnk = PathBuf::from(program_data)
+            let lnk_dir = PathBuf::from(program_data)
                 .join("Microsoft")
                 .join("Windows")
                 .join("Start Menu")
                 .join("Programs")
-                .join("Zeno.lnk");
-            let _ = std::fs::remove_file(lnk);
+                .join("Zeno");
+            let _ = std::fs::remove_dir_all(lnk_dir);
+        }
+        if let Some(public) = std::env::var_os("PUBLIC") {
+            let desk = PathBuf::from(public).join("Desktop").join("Zeno.lnk");
+            let _ = std::fs::remove_file(desk);
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let desk = PathBuf::from(profile).join("Desktop").join("Zeno.lnk");
+            let _ = std::fs::remove_file(desk);
         }
         Ok(())
     }
@@ -210,6 +232,9 @@ pub fn install_atomic(ops: &mut impl SetupOps, req: &InstallRequest) -> Result<P
             ops.create_shortcut(&dest_exe)?;
             shortcut_added = true;
         }
+        if req.create_desktop_shortcut {
+            ops.create_desktop_shortcut(&dest_exe)?;
+        }
         if req.enable_autostart {
             ops.create_autostart_task(&dest_exe)?;
         }
@@ -237,6 +262,34 @@ pub fn install_atomic(ops: &mut impl SetupOps, req: &InstallRequest) -> Result<P
     }
 
     Ok(dest_exe)
+}
+
+/// Create a Desktop `Zeno.lnk` shortcut pointing to `exe_path`.
+pub fn create_desktop_shortcut_file(exe_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let desk_dir = std::env::var_os("PUBLIC")
+            .map(|p| PathBuf::from(p).join("Desktop"))
+            .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Desktop")));
+        if let Some(dir) = desk_dir {
+            let lnk = dir.join("Zeno.lnk");
+            let lnk_esc = lnk.to_string_lossy().replace('\'', "''");
+            let exe_esc = exe_path.to_string_lossy().replace('\'', "''");
+            let ps = format!(
+                "$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk_esc}');\
+                 $s.TargetPath='{exe_esc}';$s.IconLocation='{exe_esc},0';$s.Description='Zeno SNI Bypass';$s.Save()"
+            );
+            let _ = std::process::Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["-NoProfile", "-Command", &ps])
+                .status();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = exe_path;
+    Ok(())
 }
 
 /// Cleanly uninstall Zeno and all system registrations.
@@ -299,6 +352,9 @@ mod tests {
             self.shortcut_present = true;
             Ok(())
         }
+        fn create_desktop_shortcut(&mut self, _exe_path: &Path) -> Result<()> {
+            Ok(())
+        }
         fn remove_shortcut(&mut self) -> Result<()> {
             self.shortcut_present = false;
             Ok(())
@@ -325,6 +381,7 @@ mod tests {
         let req = InstallRequest {
             target_dir: PathBuf::from(r"C:\Program Files\Zeno"),
             source_exe: PathBuf::from(r"C:\Temp\Zeno-Setup.exe"),
+            create_desktop_shortcut: true,
             create_shortcut: true,
             enable_autostart: true,
             version: "0.1.0".into(),
@@ -343,6 +400,7 @@ mod tests {
         let req = InstallRequest {
             target_dir: PathBuf::from(r"C:\Program Files\Zeno"),
             source_exe: PathBuf::from(r"C:\Temp\Zeno-Setup.exe"),
+            create_desktop_shortcut: true,
             create_shortcut: true,
             enable_autostart: true,
             version: "0.1.0".into(),

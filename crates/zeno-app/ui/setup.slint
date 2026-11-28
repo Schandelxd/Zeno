@@ -1,0 +1,438 @@
+import { CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "tokens.slint";
+
+export { Theme }
+
+component RadioCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> selected;
+    callback clicked();
+
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: root.selected ? Theme.ink : Theme.hairline;
+    border-radius: 12px;
+
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: start;
+            padding-top: 3px;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                border-width: 1.5px;
+                border-color: root.selected ? Theme.accent : Theme.muted;
+                background: root.selected ? Theme.accent : transparent;
+                Rectangle {
+                    visible: root.selected;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    x: 5px;
+                    y: 5px;
+                    background: Theme.on-accent;
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: root.title; font-size: 15px; font-weight: 500; color: Theme.ink; }
+            Text { text: root.subtitle; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
+        }
+    }
+
+    TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+}
+
+export component SetupApp inherits Window {
+    title: "Zeno Setup";
+    preferred-width: 560px;
+    preferred-height: 420px;
+    min-width: 560px;
+    min-height: 420px;
+    max-width: 560px;
+    max-height: 420px;
+    background: Theme.canvas;
+
+    // 0=Welcome, 1=License, 2=Type, 3=Location, 4=Options, 5=Ready, 6=Installing, 7=Finished, 8=Error
+    in-out property <int> step: 0;
+    in-out property <bool> license-accepted: false;
+    in-out property <bool> pick-install: true; // true=Install, false=Portable
+    in-out property <string> target-path: "C:\\Program Files\\Zeno";
+    in-out property <string> path-error: "";
+    in-out property <string> space-info: "Required: ~12 MB";
+    in-out property <bool> is-upgrade: false;
+
+    // Options (Install only)
+    in-out property <bool> opt-desktop-shortcut: true;
+    in-out property <bool> opt-start-menu: true;
+    in-out property <bool> opt-autostart: false;
+    in-out property <bool> opt-tray: true;
+
+    // Progress & Finish
+    in-out property <string> progress-step: "Preparing…";
+    in-out property <string> progress-detail: "";
+    in-out property <int> progress-pct: 0;
+    in-out property <bool> launch-on-finish: true;
+    in-out property <string> error-text: "";
+    in-out property <string> log-path-text: "";
+    in-out property <bool> can-use-offline: false;
+
+    callback next-clicked();
+    callback back-clicked();
+    callback cancel-clicked();
+    callback browse-clicked();
+    callback path-edited(string);
+    callback retry-clicked();
+    callback offline-package-clicked();
+    callback finish-clicked();
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 16px;
+
+        // ======== Main Step Area ========
+        Rectangle {
+            vertical-stretch: 1;
+
+            // 0: Welcome
+            if step == 0: VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+
+                Rectangle {
+                    width: 56px;
+                    height: 56px;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    background: Theme.surface;
+
+                    Path {
+                        width: 28px;
+                        height: 28px;
+                        x: 14px;
+                        y: 14px;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 24; viewbox-height: 24;
+                        stroke: Theme.ink;
+                        stroke-width: 1.5px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        fill: transparent;
+                        commands: "M5 6 L19 6 L5 18 L19 18";
+                    }
+                }
+
+                Text {
+                    text: "Welcome to Zeno Setup";
+                    font-size: 26px;
+                    font-weight: 500;
+                    letter-spacing: -0.5px;
+                    color: Theme.ink;
+                }
+                Text {
+                    text: "Zeno helps HTTPS sites get past networks that filter by site name (SNI).";
+                    font-size: 14px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Not a VPN. Your traffic isn’t encrypted or rerouted.";
+                    font-size: 12px;
+                    color: Theme.muted;
+                }
+            }
+
+            // 1: License and Notices
+            if step == 1: VerticalLayout {
+                spacing: 12px;
+                Text { text: "License and notices"; font-size: 20px; font-weight: 500; color: Theme.ink; }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    border-radius: 10px;
+
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: "Zeno is licensed under the MIT License.\n\nThird-Party Notices:\n• GoodbyeDPI techniques — Apache License 2.0 (ValdikSS)\n• WinDivert 2.2.2 — GNU LGPLv3 (basil00)\n• Slint UI Toolkit — Royalty-free / GPLv3\n• Inter Font / Segoe UI — SIL OFL / System\n\nZeno is not a VPN. It does not encrypt traffic, hide destination IP addresses, or bypass IP-level blocks. Use only where lawful.";
+                                font-size: 12px;
+                                color: Theme.ink;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                CheckBox {
+                    text: "I accept the license and third-party notices";
+                    checked <=> root.license-accepted;
+                }
+            }
+
+            // 2: Setup Type
+            if step == 2: VerticalLayout {
+                spacing: 12px;
+                Text { text: "Choose setup type"; font-size: 20px; font-weight: 500; color: Theme.ink; }
+
+                RadioCard {
+                    title: "Install (recommended)";
+                    subtitle: "Installs Zeno to Program Files, creates Desktop and Start menu shortcuts, and registers in Settings > Apps.";
+                    selected: root.pick-install;
+                    clicked => {
+                        root.pick-install = true;
+                        root.target-path = "C:\\Program Files\\Zeno";
+                        root.path-edited(root.target-path);
+                    }
+                }
+
+                RadioCard {
+                    title: "Portable";
+                    subtitle: "Runs from a folder you choose. No Start menu entry, no startup option.";
+                    selected: !root.pick-install;
+                    clicked => {
+                        root.pick-install = false;
+                        root.path-edited(root.target-path);
+                    }
+                }
+            }
+
+            // 3: Location
+            if step == 3: VerticalLayout {
+                spacing: 12px;
+                Text {
+                    text: root.pick-install ? "Install location" : "Portable folder";
+                    font-size: 20px;
+                    font-weight: 500;
+                    color: Theme.ink;
+                }
+                Text {
+                    text: "Choose a folder on a local fixed drive.";
+                    font-size: 12px;
+                    color: Theme.muted;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.target-path;
+                        edited(val) => { root.path-edited(val); }
+                    }
+                    Rectangle {
+                        width: 88px;
+                        height: 36px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        background: br-ta.has-hover ? Theme.hover : Theme.surface;
+                        Text { text: "Browse…"; font-size: 13px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
+                        br-ta := TouchArea { clicked => { root.browse-clicked(); } mouse-cursor: pointer; }
+                    }
+                }
+
+                Text { text: root.space-info; font-size: 12px; color: Theme.muted; }
+
+                if root.is-upgrade: Text {
+                    text: "An existing Zeno installation was found here and will be upgraded.";
+                    font-size: 12px;
+                    color: Theme.accent-text;
+                }
+
+                if root.path-error != "": Text {
+                    text: root.path-error;
+                    font-size: 12px;
+                    color: Theme.warning;
+                    wrap: word-wrap;
+                }
+            }
+
+            // 4: Options (Install only)
+            if step == 4: VerticalLayout {
+                spacing: 12px;
+                Text { text: "Install options"; font-size: 20px; font-weight: 500; color: Theme.ink; }
+
+                CheckBox { text: "Create Desktop shortcut"; checked <=> root.opt-desktop-shortcut; }
+                CheckBox { text: "Create Start menu shortcut (searchable in Windows Search)"; checked <=> root.opt-start-menu; }
+                CheckBox { text: "Start Zeno with Windows"; checked <=> root.opt-autostart; }
+                CheckBox { text: "Keep Zeno running in the system tray when I close the window"; checked <=> root.opt-tray; }
+            }
+
+            // 5: Ready to Install
+            if step == 5: VerticalLayout {
+                spacing: 12px;
+                Text { text: "Ready to install"; font-size: 20px; font-weight: 500; color: Theme.ink; }
+
+                Rectangle {
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    border-radius: 10px;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 6px;
+                        Text { text: "Mode: " + (root.pick-install ? "Install" : "Portable"); font-size: 13px; color: Theme.ink; }
+                        Text { text: "Location: " + root.target-path; font-size: 13px; color: Theme.ink; wrap: word-wrap; }
+                        Text { text: "Source: github.com/Schandelxd/Zeno (HTTPS + SHA-256 verified)"; font-size: 12px; color: Theme.muted; }
+                        Text { text: "Estimated size: ~12 MB"; font-size: 12px; color: Theme.muted; }
+                    }
+                }
+            }
+
+            // 6: Installing
+            if step == 6: VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                Text { text: root.progress-step; font-size: 18px; font-weight: 500; color: Theme.ink; }
+
+                Rectangle {
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.hairline;
+                    Rectangle {
+                        x: 0;
+                        height: 8px;
+                        border-radius: 4px;
+                        width: parent.width * (root.progress-pct / 100.0);
+                        background: Theme.accent;
+                        animate width { duration: 150ms; easing: ease-out; }
+                    }
+                }
+
+                Text { text: root.progress-detail; font-size: 12px; color: Theme.muted; }
+            }
+
+            // 7: Finished
+            if step == 7: VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                Text {
+                    text: root.pick-install ? "Zeno is installed" : "Zeno is ready";
+                    font-size: 24px;
+                    font-weight: 500;
+                    color: Theme.ink;
+                }
+                if !root.pick-install: Text {
+                    text: "Portable mode: To uninstall later, simply delete this folder.";
+                    font-size: 12px;
+                    color: Theme.muted;
+                }
+                CheckBox {
+                    text: "Launch Zeno";
+                    checked <=> root.launch-on-finish;
+                }
+            }
+
+            // 8: Error
+            if step == 8: VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                Text { text: "Setup failed"; font-size: 22px; font-weight: 500; color: Theme.warning; }
+                Text { text: root.error-text; font-size: 13px; color: Theme.ink; wrap: word-wrap; }
+                if root.log-path-text != "": Text {
+                    text: "Log: " + root.log-path-text;
+                    font-size: 11px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+                if root.can-use-offline: Rectangle {
+                    height: 34px;
+                    width: 210px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    background: off-ta.has-hover ? Theme.hover : Theme.surface;
+                    Text { text: "Use an offline package…"; font-size: 13px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
+                    off-ta := TouchArea { clicked => { root.offline-package-clicked(); } mouse-cursor: pointer; }
+                }
+            }
+        }
+
+        // ======== Bottom Navigation Bar ========
+        Rectangle { height: 1px; background: Theme.hairline; }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+
+            if step > 0 && step < 6: Rectangle {
+                width: 84px;
+                height: 34px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                background: bk-ta.has-hover ? Theme.hover : Theme.surface;
+                Text { text: "Back"; font-size: 13px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
+                bk-ta := TouchArea { clicked => { root.back-clicked(); } mouse-cursor: pointer; }
+            }
+
+            if step < 6: Rectangle {
+                width: 96px;
+                height: 34px;
+                border-radius: 8px;
+                opacity: ((step == 1 && !root.license-accepted) || (step == 3 && root.path-error != "")) ? 0.45 : 1.0;
+                background: Theme.ink;
+                Text {
+                    text: step == 5 ? "Install" : "Next";
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: Theme.btn-ink-text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    enabled: !((step == 1 && !root.license-accepted) || (step == 3 && root.path-error != ""));
+                    clicked => { root.next-clicked(); }
+                    mouse-cursor: pointer;
+                }
+            }
+
+            if step == 8: Rectangle {
+                width: 88px;
+                height: 34px;
+                border-radius: 8px;
+                background: Theme.ink;
+                Text { text: "Retry"; font-size: 13px; font-weight: 500; color: Theme.btn-ink-text; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.retry-clicked(); } mouse-cursor: pointer; }
+            }
+
+            if step == 7: Rectangle {
+                width: 96px;
+                height: 34px;
+                border-radius: 8px;
+                background: Theme.ink;
+                Text { text: "Finish"; font-size: 13px; font-weight: 500; color: Theme.btn-ink-text; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.finish-clicked(); } mouse-cursor: pointer; }
+            }
+
+            if step != 7: Rectangle {
+                width: 84px;
+                height: 34px;
+                border-radius: 8px;
+                background: cn-ta.has-hover ? Theme.hover : transparent;
+                Text {
+                    text: step == 8 ? "Close" : "Cancel";
+                    font-size: 13px;
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                cn-ta := TouchArea { clicked => { root.cancel-clicked(); } mouse-cursor: pointer; }
+            }
+        }
+    }
+}

@@ -1,0 +1,421 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use slint::{ComponentHandle, SharedString};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use zeno_core::config::{InstallMode, ZenoConfig};
+use zeno_win::downloader::{
+    download_file_winhttp, extract_offline_payload, setup_temp_dir, verify_manifest_file,
+};
+use zeno_win::setup::{WindowsSetupOps, install_atomic};
+use zeno_win::{
+    InstallRequest, browse_for_folder, free_disk_space_bytes, is_safe_install_path,
+    is_user_admin, is_windows_dark_theme, relaunch_elevated,
+};
+
+slint::include_modules!();
+
+const RELEASE_TAG: &str = "v0.2.0";
+const PAYLOAD_EXE_URL: &str =
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.0/Zeno.exe";
+const MIN_REQUIRED_BYTES: u64 = 25 * 1024 * 1024;
+
+// Optional build-time pinned SHA-256 and byte size for Zeno.exe
+const PINNED_EXE_SHA256: Option<&str> = option_env!("ZENO_PAYLOAD_SHA256");
+const PINNED_EXE_SIZE: Option<&str> = option_env!("ZENO_PAYLOAD_SIZE");
+
+fn pinned_size() -> u64 {
+    PINNED_EXE_SIZE
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn validate_location(raw: &str, pick_install: bool) -> (String, String, bool) {
+    let p = Path::new(raw.trim());
+    if let Err(e) = is_safe_install_path(p) {
+        return (e.to_string(), "Required: ~12 MB".into(), false);
+    }
+
+    let free = free_disk_space_bytes(p);
+    let space_info = match free {
+        Some(bytes) => {
+            let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            if bytes < MIN_REQUIRED_BYTES {
+                return (
+                    "Not enough free disk space (need at least 25 MB)".into(),
+                    format!("Required: ~12 MB · Free: {gb:.1} GB"),
+                    false,
+                );
+            }
+            format!("Required: ~12 MB · Free: {gb:.1} GB")
+        }
+        None => "Required: ~12 MB".into(),
+    };
+
+    let is_upgrade = pick_install && p.join("Zeno.exe").exists();
+    (String::new(), space_info, is_upgrade)
+}
+
+#[derive(Clone)]
+struct SetupParams {
+    pick_install: bool,
+    target_dir: PathBuf,
+    desktop_shortcut: bool,
+    start_menu: bool,
+    autostart: bool,
+    tray_on_close: bool,
+    offline_zip: Option<PathBuf>,
+}
+
+fn run_install_worker(
+    params: SetupParams,
+    cancel: Arc<AtomicBool>,
+    mut on_progress: impl FnMut(&str, &str, i32),
+) -> Result<PathBuf, (i32, String)> {
+    on_progress("Preparing staging folder…", "", 10);
+    let staging = setup_temp_dir().map_err(|e| (4, e.to_string()))?;
+    let staged_exe = staging.join("Zeno.exe");
+    let expected_sha = PINNED_EXE_SHA256.unwrap_or("");
+    let expected_sz = pinned_size();
+
+    if let Some(ref zip_path) = params.offline_zip {
+        on_progress("Extracting offline package…", &zip_path.to_string_lossy(), 35);
+        extract_offline_payload(zip_path, &staging).map_err(|e| (3, e.to_string()))?;
+    } else {
+        // Check if Zeno-Payload.zip sits next to Zeno-Setup.exe first? No, online stub downloads unless user picks offline or offline zip is passed.
+        on_progress("Downloading Zeno 0.2.0…", PAYLOAD_EXE_URL, 20);
+        download_file_winhttp(
+            PAYLOAD_EXE_URL,
+            &staged_exe,
+            expected_sz,
+            &cancel,
+            |done, total, speed| {
+                let mb_done = done as f64 / (1024.0 * 1024.0);
+                let mb_tot = total as f64 / (1024.0 * 1024.0);
+                let kb_s = speed / 1024;
+                let pct = (done * 50)
+                    .checked_div(total)
+                    .map(|p| 20 + p as i32)
+                    .unwrap_or(45);
+                on_progress(
+                    "Downloading Zeno 0.2.0…",
+                    &format!("{mb_done:.1} / {mb_tot:.1} MB ({kb_s} KB/s)"),
+                    pct.clamp(20, 70),
+                );
+            },
+        )
+        .map_err(|e| (3, e.to_string()))?;
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err((4, "Installation cancelled".into()));
+    }
+
+    on_progress("Verifying SHA-256 checksum…", "", 75);
+    verify_manifest_file(&staged_exe, expected_sz, expected_sha).map_err(|e| (3, e.to_string()))?;
+
+    let installed_exe = if params.pick_install {
+        on_progress("Installing Zeno and creating shortcuts…", "", 85);
+        // Re-verify immediately before moving into place
+        verify_manifest_file(&staged_exe, expected_sz, expected_sha)
+            .map_err(|e| (3, e.to_string()))?;
+
+        let req = InstallRequest {
+            target_dir: params.target_dir.clone(),
+            source_exe: staged_exe.clone(),
+            create_desktop_shortcut: params.desktop_shortcut,
+            create_shortcut: params.start_menu,
+            enable_autostart: params.autostart,
+            version: RELEASE_TAG.trim_start_matches('v').to_owned(),
+        };
+        let mut ops = WindowsSetupOps;
+        let exe = install_atomic(&mut ops, &req).map_err(|e| (4, e.to_string()))?;
+
+        // Persist user's initial config in %LOCALAPPDATA%\Zeno\config.toml
+        let cfg = ZenoConfig {
+            install_mode: InstallMode::Installed {
+                path: params.target_dir.to_string_lossy().into_owned(),
+            },
+            autostart: params.autostart,
+            close_to_tray: params.tray_on_close,
+            ..Default::default()
+        };
+        let cfg_path = cfg.data_dir().join("config.toml");
+        let _ = cfg.save(&cfg_path);
+        exe
+    } else {
+        on_progress("Extracting Portable Zeno…", "", 85);
+        verify_manifest_file(&staged_exe, expected_sz, expected_sha)
+            .map_err(|e| (3, e.to_string()))?;
+        std::fs::create_dir_all(&params.target_dir).map_err(|e| (4, e.to_string()))?;
+        let dest_exe = params.target_dir.join("Zeno.exe");
+        std::fs::copy(&staged_exe, &dest_exe).map_err(|e| (4, e.to_string()))?;
+        let cfg = ZenoConfig {
+            install_mode: InstallMode::Portable,
+            autostart: false,
+            close_to_tray: params.tray_on_close,
+            ..Default::default()
+        };
+        let _ = cfg.save(&params.target_dir.join("Zeno-data").join("config.toml"));
+        dest_exe
+    };
+
+    let _ = std::fs::remove_dir_all(&staging);
+    on_progress("Finished", "", 100);
+    Ok(installed_exe)
+}
+
+fn try_silent_mode() -> Option<i32> {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a.eq_ignore_ascii_case("/S")) {
+        return None;
+    }
+    let portable = args.iter().any(|a| a.eq_ignore_ascii_case("/PORTABLE"));
+    let nolaunch = args.iter().any(|a| a.eq_ignore_ascii_case("/NOLAUNCH"));
+    let target = args
+        .iter()
+        .find_map(|a| a.strip_prefix("/D=").or_else(|| a.strip_prefix("/d=")))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if portable {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("Zeno")))
+                    .unwrap_or_else(|| PathBuf::from("Zeno"))
+            } else {
+                PathBuf::from(r"C:\Program Files\Zeno")
+            }
+        });
+
+    if is_safe_install_path(&target).is_err() {
+        return Some(1);
+    }
+    if !portable && !is_user_admin() {
+        return Some(2);
+    }
+
+    let local_zip = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("Zeno-Payload.zip")))
+        .filter(|p| p.exists());
+
+    let params = SetupParams {
+        pick_install: !portable,
+        target_dir: target,
+        desktop_shortcut: !portable,
+        start_menu: !portable,
+        autostart: false,
+        tray_on_close: true,
+        offline_zip: local_zip,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    match run_install_worker(params, cancel, |_, _, _| {}) {
+        Ok(exe) => {
+            if !nolaunch {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            Some(0)
+        }
+        Err((code, _)) => Some(code),
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(exit_code) = try_silent_mode() {
+        std::process::exit(exit_code);
+    }
+
+    let app = SetupApp::new()?;
+    app.global::<Theme>().set_dark_mode(is_windows_dark_theme());
+
+    let (err0, sp0, upg0) = validate_location(&app.get_target_path(), true);
+    app.set_path_error(SharedString::from(err0));
+    app.set_space_info(SharedString::from(sp0));
+    app.set_is_upgrade(upg0);
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let installed_exe_rc = std::rc::Rc::new(std::cell::RefCell::new(None::<PathBuf>));
+
+    {
+        let app_weak = app.as_weak();
+        app.on_path_edited(move |val| {
+            let Some(a) = app_weak.upgrade() else { return };
+            let (err, sp, upg) = validate_location(&val, a.get_pick_install());
+            a.set_path_error(SharedString::from(err));
+            a.set_space_info(SharedString::from(sp));
+            a.set_is_upgrade(upg);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        app.on_browse_clicked(move || {
+            let Some(a) = app_weak.upgrade() else { return };
+            if let Some(chosen) = browse_for_folder(&a.get_target_path()) {
+                let s = chosen.to_string_lossy().into_owned();
+                a.set_target_path(SharedString::from(&s));
+                let (err, sp, upg) = validate_location(&s, a.get_pick_install());
+                a.set_path_error(SharedString::from(err));
+                a.set_space_info(SharedString::from(sp));
+                a.set_is_upgrade(upg);
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        app.on_back_clicked(move || {
+            let Some(a) = app_weak.upgrade() else { return };
+            let cur = a.get_step();
+            if cur == 5 && !a.get_pick_install() {
+                a.set_step(3); // Portable skips Options
+            } else if cur > 0 {
+                a.set_step(cur - 1);
+            }
+        });
+    }
+
+    let start_install = {
+        let app_weak = app.as_weak();
+        let cancel = Arc::clone(&cancel_flag);
+        let exe_cell = std::rc::Rc::clone(&installed_exe_rc);
+        move |offline_zip: Option<PathBuf>| {
+            let Some(a) = app_weak.upgrade() else { return };
+            if a.get_pick_install() && !is_user_admin() {
+                match relaunch_elevated("") {
+                    Ok(true) => {
+                        let _ = slint::quit_event_loop();
+                        return;
+                    }
+                    _ => {
+                        a.set_error_text(SharedString::from(
+                            "Administrator permission was declined. Choose Portable or click Retry.",
+                        ));
+                        a.set_can_use_offline(false);
+                        a.set_step(8);
+                        return;
+                    }
+                }
+            }
+
+            cancel.store(false, Ordering::SeqCst);
+            a.set_step(6);
+            a.set_progress_step(SharedString::from("Preparing…"));
+            a.set_progress_detail(SharedString::from(""));
+            a.set_progress_pct(5);
+
+            let params = SetupParams {
+                pick_install: a.get_pick_install(),
+                target_dir: PathBuf::from(a.get_target_path().to_string()),
+                desktop_shortcut: a.get_opt_desktop_shortcut(),
+                start_menu: a.get_opt_start_menu(),
+                autostart: a.get_opt_autostart(),
+                tray_on_close: a.get_opt_tray(),
+                offline_zip,
+            };
+
+            let aw = a.as_weak();
+            let cancel_c = Arc::clone(&cancel);
+            let _ = exe_cell;
+            std::thread::spawn(move || {
+                let res = run_install_worker(params, cancel_c, |step_s, det_s, pct| {
+                    let s1 = step_s.to_owned();
+                    let s2 = det_s.to_owned();
+                    let aw2 = aw.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = aw2.upgrade() {
+                            ui.set_progress_step(SharedString::from(s1));
+                            ui.set_progress_detail(SharedString::from(s2));
+                            ui.set_progress_pct(pct);
+                        }
+                    });
+                });
+
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = aw.upgrade() {
+                        match res {
+                            Ok(_exe) => {
+                                ui.set_step(7);
+                            }
+                            Err((code, msg)) => {
+                                ui.set_error_text(SharedString::from(msg));
+                                ui.set_can_use_offline(code == 3);
+                                ui.set_step(8);
+                            }
+                        }
+                    }
+                });
+            });
+        }
+    };
+
+    {
+        let app_weak = app.as_weak();
+        let start_fn = start_install.clone();
+        app.on_next_clicked(move || {
+            let Some(a) = app_weak.upgrade() else { return };
+            let cur = a.get_step();
+            match cur {
+                3 if !a.get_pick_install() => a.set_step(5), // Portable skips Options
+                5 => start_fn(None),
+                _ => a.set_step(cur + 1),
+            }
+        });
+    }
+
+    {
+        let start_fn = start_install.clone();
+        app.on_retry_clicked(move || {
+            start_fn(None);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let start_fn = start_install.clone();
+        app.on_offline_package_clicked(move || {
+            let candidate = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("Zeno-Payload.zip")))
+                .filter(|p| p.exists());
+            if let Some(zip) = candidate {
+                start_fn(Some(zip));
+            } else if let Some(a) = app_weak.upgrade() {
+                a.set_error_text(SharedString::from(
+                    "Place Zeno-Payload.zip next to Zeno-Setup.exe and try again.",
+                ));
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let cancel = Arc::clone(&cancel_flag);
+        app.on_cancel_clicked(move || {
+            if let Some(a) = app_weak.upgrade()
+                && a.get_step() == 6
+            {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        app.on_finish_clicked(move || {
+            if let Some(a) = app_weak.upgrade()
+                && a.get_launch_on_finish()
+            {
+                let exe = PathBuf::from(a.get_target_path().to_string()).join("Zeno.exe");
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+    app.run()?;
+    Ok(())
+}
