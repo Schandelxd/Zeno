@@ -2,19 +2,25 @@
 
 mod mock_backend;
 
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeno_core::backend::DesyncBackend;
-use zeno_core::config::{InstallMode, ZenoConfig};
+use zeno_core::config::{InstallMode, Theme as CfgTheme, ZenoConfig, validate_hostname};
 use zeno_core::health::{build_probe_client_hello, HealthCheckResult, HealthStatus};
+use zeno_core::logs::LogBuffer;
+use zeno_core::speedtest::{SpeedTestResult, format_mbps};
 use zeno_core::state::{AppState, StateManager};
-use zeno_core::strategy::{DecoyMethod, SplitPosition, Strategy};
-use zeno_win::WinDivertBackend;
+use zeno_core::strategy::{DecoyMethod, Strategy};
+use zeno_win::driver::stop_windivert_service;
+use zeno_win::setup::{WindowsSetupOps, install_atomic, uninstall_atomic};
+use zeno_win::{InstallRequest, SingleInstanceGuard, WinDivertBackend, run_https_speed_test};
 
 slint::include_modules!();
 
@@ -34,20 +40,46 @@ fn create_backend() -> Box<dyn DesyncBackend> {
     }
 }
 
-fn sync_ui(app: &App, mgr: &StateManager) {
-    let (state_str, status_text) = match &mgr.state {
-        AppState::Off => ("off", "Bypass is off".to_owned()),
-        AppState::Starting => ("starting", "Starting…".to_owned()),
-        AppState::On => ("on", "Bypass is on".to_owned()),
-        AppState::Blocked => ("blocked", "Blocked".to_owned()),
-        AppState::Searching => ("searching", "Blocked, tuning TTL…".to_owned()),
-        AppState::Unreachable => ("unreachable", "Unreachable: IP block".to_owned()),
-        AppState::Error(msg) => ("error", format!("Error: {msg}")),
+fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
+    let (state_str, status_title, status_sub) = match &mgr.state {
+        AppState::Off => (
+            "off",
+            "Off".to_owned(),
+            "Turn on to start the bypass".to_owned(),
+        ),
+        AppState::Starting => (
+            "starting",
+            "Starting…".to_owned(),
+            "Starting the bypass".to_owned(),
+        ),
+        AppState::On => (
+            "on",
+            "Bypass is on".to_owned(),
+            mgr.warning
+                .clone()
+                .unwrap_or_else(|| "Last checked just now".to_owned()),
+        ),
+        AppState::Blocked => (
+            "blocked",
+            "Some sites still blocked".to_owned(),
+            "Open Advanced to change the strategy".to_owned(),
+        ),
+        AppState::Searching => (
+            "tuning",
+            "Finding the best settings…".to_owned(),
+            "Testing TTL 1 to 12".to_owned(),
+        ),
+        AppState::Unreachable => (
+            "unreachable",
+            "Unreachable".to_owned(),
+            "This site is blocked by IP and can’t be fixed here".to_owned(),
+        ),
+        AppState::Error(msg) => ("blocked", "Error".to_owned(), msg.clone()),
     };
 
     app.set_app_state(SharedString::from(state_str));
-    app.set_status_text(SharedString::from(status_text));
-    app.set_warning_text(SharedString::from(mgr.warning.as_deref().unwrap_or("")));
+    app.set_status_title(SharedString::from(status_title));
+    app.set_status_sub(SharedString::from(status_sub));
 
     let site_models: Vec<SiteStatus> = mgr
         .site_statuses()
@@ -62,12 +94,31 @@ fn sync_ui(app: &App, mgr: &StateManager) {
             SiteStatus {
                 name: SharedString::from(&s.site),
                 status: SharedString::from(status),
-                latency_ms: s.latency_ms.unwrap_or(0) as i32,
             }
         })
         .collect();
-
     app.set_sites(ModelRc::new(VecModel::from(site_models)));
+
+    let log_rows: Vec<LogRow> = logs
+        .entries()
+        .iter()
+        .map(|e| LogRow {
+            timestamp: SharedString::from(&e.timestamp),
+            message: SharedString::from(&e.message),
+        })
+        .collect();
+    app.set_logs(ModelRc::new(VecModel::from(log_rows)));
+
+    match mgr.strategy.decoy_method {
+        DecoyMethod::WrongChecksum => {
+            app.set_ttl_label(SharedString::from("Auto (checksum)"));
+            app.set_fake_label(SharedString::from("Bad checksum"));
+        }
+        DecoyMethod::LowTtl(ttl) => {
+            app.set_ttl_label(SharedString::from(format!("Auto (found: {ttl})")));
+            app.set_fake_label(SharedString::from(format!("Low TTL ({ttl})")));
+        }
+    }
 }
 
 fn probe_site(site: &str, timeout: Duration) -> HealthCheckResult {
@@ -131,15 +182,52 @@ fn probe_site(site: &str, timeout: Duration) -> HealthCheckResult {
     }
 }
 
+fn apply_theme(app: &App, idx: i32) {
+    let dark = match idx {
+        1 => false,
+        2 => true,
+        _ => false, // System default fallback; light by default unless dark detected
+    };
+    app.global::<Theme>().set_dark_mode(dark);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Handle --uninstall CLI flag before UI startup
+    if std::env::args().any(|a| a == "--uninstall") {
+        let exe = std::env::current_exe()?;
+        if let Some(dir) = exe.parent() {
+            let mut ops = WindowsSetupOps;
+            let _ = uninstall_atomic(&mut ops, dir);
+        }
+        return Ok(());
+    }
+
+    // Single-instance guard (non-preview)
+    let _instance_guard = if !cfg!(feature = "preview") {
+        match SingleInstanceGuard::try_acquire() {
+            Ok(Some(g)) => Some(g),
+            Ok(None) => return Ok(()),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    // Clean any orphaned driver service from an earlier crash
+    if !cfg!(feature = "preview") {
+        stop_windivert_service();
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter("zeno=info")
         .init();
 
     let default_cfg = ZenoConfig::default();
     let cfg_file = config_path(&default_cfg);
+    let first_run = !cfg_file.exists() && !cfg!(feature = "preview");
     let cfg = ZenoConfig::load(&cfg_file).unwrap_or(default_cfg);
 
+    let logs_rc = Rc::new(RefCell::new(LogBuffer::default()));
     let state_mgr = Rc::new(RefCell::new(StateManager::new(
         cfg.strategy.clone(),
         cfg.sites.clone(),
@@ -147,90 +235,251 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )));
     let backend = Rc::new(RefCell::new(create_backend()));
     let config_rc = Rc::new(RefCell::new(cfg.clone()));
+    let speed_cancel = Arc::new(AtomicBool::new(false));
+    let speed_running = Arc::new(AtomicBool::new(false));
 
     let app = App::new()?;
-    app.set_autostart(cfg.autostart);
-    app.set_check_interval(cfg.check_interval_secs as i32);
-    app.set_install_mode_text(SharedString::from(match &cfg.install_mode {
-        InstallMode::Portable => "Portable",
-        InstallMode::Installed { .. } => "Installed",
-    }));
-    app.set_decoy_sni(SharedString::from(&cfg.strategy.decoy_sni));
-    app.set_reverse_frag(cfg.strategy.reverse_frag);
-    app.set_max_payload(cfg.strategy.max_payload);
-    match cfg.strategy.decoy_method {
-        DecoyMethod::WrongChecksum => app.set_decoy_method(SharedString::from("wrong-checksum")),
-        DecoyMethod::LowTtl(ttl) => {
-            app.set_decoy_method(SharedString::from("low-ttl"));
-            app.set_ttl_value(ttl as i32);
-        }
+    if first_run {
+        app.set_current_page(SharedString::from("firstrun"));
     }
-    sync_ui(&app, &state_mgr.borrow());
+
+    let is_installed = matches!(cfg.install_mode, InstallMode::Installed { .. });
+    app.set_is_installed(is_installed);
+    app.set_autostart(cfg.autostart);
+    app.set_auto_enable(cfg.auto_enable_on_launch);
+    app.set_start_minimized(cfg.start_minimized);
+    app.set_speed_host(SharedString::from(&cfg.speed_test_host));
+    app.set_max_payload(cfg.strategy.max_payload);
+    app.set_strategy_mode_idx(if cfg.strategy_auto { 0 } else { 1 });
+
+    let app_idx = match cfg.theme {
+        CfgTheme::System => 0,
+        CfgTheme::Light => 1,
+        CfgTheme::Dark => 2,
+    };
+    app.set_appearance_idx(app_idx);
+    apply_theme(&app, app_idx);
+
+    let int_idx = match cfg.check_interval_secs {
+        30 => 0,
+        300 => 2,
+        _ => 1,
+    };
+    app.set_interval_idx(int_idx);
+
+    if let Some(ref last) = cfg.last_speed_test {
+        app.set_speed_state(SharedString::from("done"));
+        app.set_speed_caption(SharedString::from("Last run previously"));
+        app.set_speed_down(SharedString::from(format_mbps(last.down_mbps)));
+        app.set_speed_up(SharedString::from(format_mbps(last.up_mbps)));
+        app.set_speed_ping(SharedString::from(last.ping_ms.to_string()));
+    }
+
+    sync_ui(&app, &state_mgr.borrow(), &logs_rc.borrow());
+
+    // Window chrome controls
+    {
+        let app_weak = app.as_weak();
+        app.on_minimize_window(move || {
+            if let Some(a) = app_weak.upgrade() {
+                a.window().set_minimized(true);
+            }
+        });
+    }
+    {
+        let be = Rc::clone(&backend);
+        app.on_close_window(move || {
+            let _ = be.borrow_mut().stop();
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+    // Appearance
+    {
+        let app_weak = app.as_weak();
+        app.on_appearance_changed(move |idx| {
+            if let Some(a) = app_weak.upgrade() {
+                apply_theme(&a, idx);
+            }
+        });
+    }
 
     // Toggle bypass
     {
         let app_weak = app.as_weak();
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
+        let logs = Rc::clone(&logs_rc);
         app.on_toggle_bypass(move || {
             let Some(app) = app_weak.upgrade() else { return };
             let mut mgr_b = mgr.borrow_mut();
             let mut be_b = be.borrow_mut();
+            let mut logs_b = logs.borrow_mut();
 
             if be_b.is_running() {
                 if let Err(e) = be_b.stop() {
                     mgr_b.on_error(e.to_string());
+                    logs_b.push(format!("Stop failed: {e}"));
                 } else {
                     mgr_b.stop();
+                    logs_b.push("Bypass stopped");
                 }
             } else {
                 mgr_b.start();
-                sync_ui(&app, &mgr_b);
+                logs_b.push("Bypass starting");
+                sync_ui(&app, &mgr_b, &logs_b);
                 match be_b.start(&mgr_b.strategy) {
                     Ok(()) => {
                         mgr_b.mark_running();
+                        logs_b.push("Bypass started");
                         let results: Vec<HealthCheckResult> = mgr_b
                             .health
                             .sites
                             .iter()
                             .map(|s| probe_site(&s.site, Duration::from_secs(3)))
                             .collect();
+                        for r in &results {
+                            logs_b.push(format!("{} {:?}", r.site, r.status));
+                        }
                         if let Some(new_strat) = mgr_b.on_health_results(&results) {
                             let _ = be_b.apply(&new_strat);
                         }
-                        app.set_last_check_time(SharedString::from("just now"));
                     }
                     Err(e) => {
                         mgr_b.on_error(e.to_string());
+                        logs_b.push(format!("Start failed: {e}"));
                     }
                 }
             }
-            sync_ui(&app, &mgr_b);
+            sync_ui(&app, &mgr_b, &logs_b);
         });
     }
 
-    // Add site
+    // Speed test (strictly on-demand when user presses Run test)
+    {
+        let app_weak = app.as_weak();
+        let cfg_rc = Rc::clone(&config_rc);
+        let cancel_flag = Arc::clone(&speed_cancel);
+        let running_flag = Arc::clone(&speed_running);
+        let logs = Rc::clone(&logs_rc);
+
+        app.on_run_speed_test(move || {
+            let Some(app) = app_weak.upgrade() else { return };
+            if running_flag.load(Ordering::SeqCst) {
+                cancel_flag.store(true, Ordering::SeqCst);
+                running_flag.store(false, Ordering::SeqCst);
+                app.set_speed_state(SharedString::from("idle"));
+                app.set_speed_caption(SharedString::from("Not run yet"));
+                app.set_speed_progress(0);
+                return;
+            }
+
+            cancel_flag.store(false, Ordering::SeqCst);
+            running_flag.store(true, Ordering::SeqCst);
+            app.set_speed_state(SharedString::from("running"));
+            app.set_speed_caption(SharedString::from("Testing ping…"));
+            app.set_speed_progress(20);
+
+            let host = cfg_rc.borrow().speed_test_host.clone();
+            let app_w = app.as_weak();
+            let cancel_c = Arc::clone(&cancel_flag);
+            let run_c = Arc::clone(&running_flag);
+            let cfg_clone = Rc::clone(&cfg_rc);
+
+            if cfg!(feature = "preview") {
+                // In preview mode, show sample results safely without network I/O
+                let res = SpeedTestResult {
+                    down_mbps: 48.2,
+                    up_mbps: 12.1,
+                    ping_ms: 23,
+                };
+                running_flag.store(false, Ordering::SeqCst);
+                app.set_speed_state(SharedString::from("done"));
+                app.set_speed_caption(SharedString::from("Last run just now (preview)"));
+                app.set_speed_down(SharedString::from(format_mbps(res.down_mbps)));
+                app.set_speed_up(SharedString::from(format_mbps(res.up_mbps)));
+                app.set_speed_ping(SharedString::from(res.ping_ms.to_string()));
+                logs.borrow_mut().push("Speed test completed (preview)");
+                return;
+            }
+
+            std::thread::spawn(move || {
+                let res = run_https_speed_test(&host, &cancel_c, |phase, pct| {
+                    let phase_s = phase.to_owned();
+                    let aw = app_w.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(a) = aw.upgrade() {
+                            a.set_speed_caption(SharedString::from(phase_s));
+                            a.set_speed_progress(pct as i32);
+                        }
+                    });
+                });
+
+                run_c.store(false, Ordering::SeqCst);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(a) = app_w.upgrade() {
+                        match res {
+                            Ok(r) => {
+                                a.set_speed_state(SharedString::from("done"));
+                                a.set_speed_caption(SharedString::from("Last run just now"));
+                                a.set_speed_down(SharedString::from(format_mbps(r.down_mbps)));
+                                a.set_speed_up(SharedString::from(format_mbps(r.up_mbps)));
+                                a.set_speed_ping(SharedString::from(r.ping_ms.to_string()));
+                                a.set_speed_progress(100);
+                            }
+                            Err(_) => {
+                                if cancel_c.load(Ordering::Relaxed) {
+                                    a.set_speed_state(SharedString::from("idle"));
+                                    a.set_speed_caption(SharedString::from("Not run yet"));
+                                } else {
+                                    a.set_speed_state(SharedString::from("fail"));
+                                    a.set_speed_caption(SharedString::from(
+                                        "Couldn’t reach the test server",
+                                    ));
+                                }
+                                a.set_speed_progress(0);
+                            }
+                        }
+                    }
+                });
+            });
+            let _ = cfg_clone;
+        });
+    }
+
+    // Add site with strict RFC 1123 validation
     {
         let app_weak = app.as_weak();
         let mgr = Rc::clone(&state_mgr);
         let cfg_rc = Rc::clone(&config_rc);
+        let logs = Rc::clone(&logs_rc);
         app.on_add_site(move |site| {
             let Some(app) = app_weak.upgrade() else { return };
-            let trimmed = site.trim().to_owned();
-            if trimmed.is_empty() {
-                return;
+            match validate_hostname(&site) {
+                Ok(valid) => {
+                    app.set_site_error(SharedString::from(""));
+                    let mut cfg_b = cfg_rc.borrow_mut();
+                    if cfg_b.sites.len() >= zeno_core::config::MAX_TEST_SITES {
+                        app.set_site_error(SharedString::from("Maximum 20 sites allowed"));
+                        return;
+                    }
+                    if !cfg_b.sites.contains(&valid) {
+                        cfg_b.sites.push(valid.clone());
+                        let _ = cfg_b.save(&config_path(&cfg_b));
+                        logs.borrow_mut().push(format!("Added test site {valid}"));
+                    }
+                    app.set_new_site_input(SharedString::from(""));
+                    let mut mgr_b = mgr.borrow_mut();
+                    mgr_b.health = zeno_core::health::HealthChecker::new(
+                        cfg_b.sites.clone(),
+                        cfg_b.check_interval_secs,
+                    );
+                    sync_ui(&app, &mgr_b, &logs.borrow());
+                }
+                Err(e) => {
+                    app.set_site_error(SharedString::from(e.to_string()));
+                }
             }
-            let mut cfg_b = cfg_rc.borrow_mut();
-            if !cfg_b.sites.contains(&trimmed) {
-                cfg_b.sites.push(trimmed.clone());
-                let _ = cfg_b.save(&config_path(&cfg_b));
-            }
-            let mut mgr_b = mgr.borrow_mut();
-            mgr_b.health = zeno_core::health::HealthChecker::new(
-                cfg_b.sites.clone(),
-                cfg_b.check_interval_secs,
-            );
-            sync_ui(&app, &mgr_b);
         });
     }
 
@@ -239,63 +488,173 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app_weak = app.as_weak();
         let mgr = Rc::clone(&state_mgr);
         let cfg_rc = Rc::clone(&config_rc);
+        let logs = Rc::clone(&logs_rc);
         app.on_remove_site(move |idx| {
             let Some(app) = app_weak.upgrade() else { return };
             let mut cfg_b = cfg_rc.borrow_mut();
             let idx = idx as usize;
             if idx < cfg_b.sites.len() {
-                cfg_b.sites.remove(idx);
+                let removed = cfg_b.sites.remove(idx);
                 let _ = cfg_b.save(&config_path(&cfg_b));
+                logs.borrow_mut().push(format!("Removed test site {removed}"));
             }
             let mut mgr_b = mgr.borrow_mut();
             mgr_b.health = zeno_core::health::HealthChecker::new(
                 cfg_b.sites.clone(),
                 cfg_b.check_interval_secs,
             );
-            sync_ui(&app, &mgr_b);
+            sync_ui(&app, &mgr_b, &logs.borrow());
         });
     }
 
-    // Save strategy
+    // Settings changed
     {
         let app_weak = app.as_weak();
+        let cfg_rc = Rc::clone(&config_rc);
+        app.on_settings_changed(move || {
+            let Some(app) = app_weak.upgrade() else { return };
+            let mut cfg_b = cfg_rc.borrow_mut();
+            cfg_b.autostart = app.get_autostart() && matches!(cfg_b.install_mode, InstallMode::Installed { .. });
+            cfg_b.auto_enable_on_launch = app.get_auto_enable();
+            cfg_b.start_minimized = app.get_start_minimized();
+            cfg_b.theme = match app.get_appearance_idx() {
+                1 => CfgTheme::Light,
+                2 => CfgTheme::Dark,
+                _ => CfgTheme::System,
+            };
+            cfg_b.check_interval_secs = match app.get_interval_idx() {
+                0 => 30,
+                2 => 300,
+                _ => 90,
+            };
+            let _ = cfg_b.save(&config_path(&cfg_b));
+        });
+    }
+
+    // Strategy changed / reset
+    {
+        let app_weak = app.as_weak();
+        let cfg_rc = Rc::clone(&config_rc);
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
-        let cfg_rc = Rc::clone(&config_rc);
-        app.on_save_strategy(move || {
+        app.on_strategy_changed(move || {
             let Some(app) = app_weak.upgrade() else { return };
-            let decoy_method = if app.get_decoy_method() == "low-ttl" {
-                DecoyMethod::LowTtl(app.get_ttl_value().clamp(1, 12) as u8)
-            } else {
-                DecoyMethod::WrongChecksum
-            };
-            let new_strat = Strategy {
-                split_position: SplitPosition::Offset(app.get_split_offset().max(1) as usize),
-                reverse_frag: app.get_reverse_frag(),
-                max_payload: app.get_max_payload(),
-                decoy_method,
-                decoy_sni: app.get_decoy_sni().to_string(),
-            };
             let mut cfg_b = cfg_rc.borrow_mut();
-            cfg_b.strategy = new_strat.clone();
+            cfg_b.strategy_auto = app.get_strategy_mode_idx() == 0;
+            cfg_b.strategy.max_payload = app.get_max_payload();
             let _ = cfg_b.save(&config_path(&cfg_b));
-            mgr.borrow_mut().strategy = new_strat.clone();
+            mgr.borrow_mut().strategy = cfg_b.strategy.clone();
             if be.borrow().is_running() {
-                let _ = be.borrow_mut().apply(&new_strat);
+                let _ = be.borrow_mut().apply(&cfg_b.strategy);
             }
         });
     }
-
-    // Save settings
     {
         let app_weak = app.as_weak();
         let cfg_rc = Rc::clone(&config_rc);
-        app.on_save_settings(move || {
+        let mgr = Rc::clone(&state_mgr);
+        let be = Rc::clone(&backend);
+        let logs = Rc::clone(&logs_rc);
+        app.on_reset_auto(move || {
             let Some(app) = app_weak.upgrade() else { return };
             let mut cfg_b = cfg_rc.borrow_mut();
-            cfg_b.autostart = app.get_autostart();
-            cfg_b.check_interval_secs = app.get_check_interval().max(10) as u64;
+            cfg_b.strategy_auto = true;
+            cfg_b.strategy = Strategy::default();
             let _ = cfg_b.save(&config_path(&cfg_b));
+            app.set_strategy_mode_idx(0);
+            app.set_max_payload(true);
+            mgr.borrow_mut().strategy = cfg_b.strategy.clone();
+            if be.borrow().is_running() {
+                let _ = be.borrow_mut().apply(&cfg_b.strategy);
+            }
+            logs.borrow_mut().push("Strategy reset to Auto");
+            sync_ui(&app, &mgr.borrow(), &logs.borrow());
+        });
+    }
+
+    // Logs copy & export
+    {
+        let app_weak = app.as_weak();
+        let logs = Rc::clone(&logs_rc);
+        let cfg_rc = Rc::clone(&config_rc);
+        app.on_export_logs(move || {
+            let Some(app) = app_weak.upgrade() else { return };
+            let export_path = cfg_rc.borrow().data_dir().join("zeno-logs.txt");
+            match std::fs::write(&export_path, logs.borrow().format_all()) {
+                Ok(()) => app.set_log_feedback(SharedString::from(format!(
+                    "Exported to {}",
+                    export_path.display()
+                ))),
+                Err(e) => app.set_log_feedback(SharedString::from(format!("Export failed: {e}"))),
+            }
+        });
+    }
+    {
+        let app_weak = app.as_weak();
+        let logs = Rc::clone(&logs_rc);
+        app.on_copy_logs(move || {
+            let Some(app) = app_weak.upgrade() else { return };
+            let text = logs.borrow().format_all();
+            let _ = std::process::Command::new("clip")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(text.as_bytes())?;
+                    }
+                    child.wait()
+                });
+            app.set_log_feedback(SharedString::from("Copied to clipboard"));
+        });
+    }
+
+    // First-run Setup callbacks
+    {
+        let app_weak = app.as_weak();
+        let cfg_rc = Rc::clone(&config_rc);
+        app.on_setup_continue(move || {
+            let Some(app) = app_weak.upgrade() else { return };
+            if app.get_pick_install() {
+                let target = PathBuf::from(app.get_install_path().to_string());
+                let Ok(exe) = std::env::current_exe() else { return };
+                let req = InstallRequest {
+                    target_dir: target.clone(),
+                    source_exe: exe,
+                    create_shortcut: app.get_create_shortcut(),
+                    enable_autostart: app.get_enable_autostart(),
+                    version: "0.1.0".to_owned(),
+                };
+                let mut ops = WindowsSetupOps;
+                match install_atomic(&mut ops, &req) {
+                    Ok(_) => {
+                        let mut cfg_b = cfg_rc.borrow_mut();
+                        cfg_b.install_mode = InstallMode::Installed {
+                            path: target.to_string_lossy().into_owned(),
+                        };
+                        cfg_b.autostart = app.get_enable_autostart();
+                        let _ = cfg_b.save(&config_path(&cfg_b));
+                        app.set_is_installed(true);
+                        app.set_autostart(cfg_b.autostart);
+                        app.set_current_page(SharedString::from("home"));
+                    }
+                    Err(e) => {
+                        app.set_setup_error(SharedString::from(e.to_string()));
+                    }
+                }
+            } else {
+                let mut cfg_b = cfg_rc.borrow_mut();
+                cfg_b.install_mode = InstallMode::Portable;
+                cfg_b.autostart = false;
+                let _ = cfg_b.save(&config_path(&cfg_b));
+                app.set_is_installed(false);
+                app.set_autostart(false);
+                app.set_current_page(SharedString::from("home"));
+            }
+        });
+    }
+    {
+        app.on_setup_cancel(move || {
+            let _ = slint::quit_event_loop();
         });
     }
 
@@ -305,6 +664,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app_weak = app.as_weak();
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
+        let logs = Rc::clone(&logs_rc);
         let interval = Duration::from_secs(cfg.check_interval_secs.max(10));
         timer.start(slint::TimerMode::Repeated, interval, move || {
             let Some(app) = app_weak.upgrade() else { return };
@@ -318,17 +678,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .map(|s| probe_site(&s.site, Duration::from_secs(3)))
                 .collect();
+            for r in &results {
+                logs.borrow_mut().push(format!("{} {:?}", r.site, r.status));
+            }
             if let Some(new_strat) = mgr_b.on_health_results(&results) {
                 let _ = be.borrow_mut().apply(&new_strat);
             }
-            app.set_last_check_time(SharedString::from("just now"));
-            sync_ui(&app, &mgr_b);
+            sync_ui(&app, &mgr_b, &logs.borrow());
         });
     }
 
     app.run()?;
 
-    // Clean shutdown
     let _ = backend.borrow_mut().stop();
+    if !cfg!(feature = "preview") {
+        stop_windivert_service();
+    }
     Ok(())
 }

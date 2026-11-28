@@ -158,14 +158,24 @@ impl WinDivertLib {
     /// The caller **must** verify the DLL's SHA-256 digest before invoking this
     /// function.  Loading an untrusted DLL runs arbitrary code in-process.
     pub unsafe fn load(path: &Path) -> Result<Self> {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_WITH_ALTERED_SEARCH_PATH,
+            LoadLibraryExW, SetDefaultDllDirectories,
+        };
 
         let wide_path: Vec<u16> =
             path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
 
-        // SAFETY: `wide_path` is a valid, null-terminated UTF-16 string pointing
-        // to a SHA-256-verified WinDivert DLL on the local filesystem.
-        let lib = unsafe { LoadLibraryW(wide_path.as_ptr()) };
+        // SAFETY: Restricts default DLL search to System32 (never CWD or PATH),
+        // then loads the SHA-256-verified WinDivert DLL by full path.
+        let lib = unsafe {
+            let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+            LoadLibraryExW(
+                wide_path.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        };
         if lib.is_null() {
             return Err(WinError::WinDivert(format!(
                 "Failed to load WinDivert.dll: {}",

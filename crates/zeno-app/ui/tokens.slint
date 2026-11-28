@@ -1,0 +1,24 @@
+// Design tokens extracted from zeno-ui.html
+export global Theme {
+    in-out property <bool> dark-mode: false;
+
+    out property <color> canvas: dark-mode ? #000000 : #FAFAFA;
+    out property <color> surface: dark-mode ? #0A0A0A : #FFFFFF;
+    out property <color> hairline: dark-mode ? #1F1F1F : #E5E5E5;
+    out property <color> ink: dark-mode ? #FAFAFA : #0A0A0A;
+    out property <color> hover: dark-mode ? #141414 : #F2F2F2;
+    out property <color> muted: dark-mode ? #A3A3A3 : #6B6B6B;
+    out property <color> accent: #10B981;
+    out property <color> accent-text: dark-mode ? #4EDEA3 : #006C49;
+    out property <color> warning: dark-mode ? #FFB3AF : #A43A3A;
+    out property <color> on-accent: #00422B;
+    out property <color> toggle-off: dark-mode ? #2E2E2E : #D4D4D4;
+    out property <color> btn-ink-text: dark-mode ? #0A0A0A : #FAFAFA;
+    out property <color> close-hover: #C42B1C;
+
+    out property <length> radius-sm: 8px;
+    out property <length> radius-md: 12px;
+    out property <length> space-1: 8px;
+    out property <length> space-2: 16px;
+    out property <length> space-3: 24px;
+}
