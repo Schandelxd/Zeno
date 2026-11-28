@@ -91,6 +91,9 @@ impl SetupOps for WindowsSetupOps {
     }
 
     fn create_shortcut(&mut self, exe_path: &Path) -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let Some(program_data) = std::env::var_os("ProgramData") else {
             return Ok(());
         };
@@ -100,12 +103,13 @@ impl SetupOps for WindowsSetupOps {
             .join("Start Menu")
             .join("Programs");
         let lnk = lnk_dir.join("Zeno.lnk");
+        let lnk_esc = lnk.to_string_lossy().replace('\'', "''");
+        let exe_esc = exe_path.to_string_lossy().replace('\'', "''");
         let ps = format!(
-            "$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.Save()",
-            lnk.display(),
-            exe_path.display()
+            "$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk_esc}');$s.TargetPath='{exe_esc}';$s.Save()"
         );
         let status = std::process::Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-Command", &ps])
             .status()?;
         if !status.success() {
@@ -128,8 +132,12 @@ impl SetupOps for WindowsSetupOps {
     }
 
     fn create_autostart_task(&mut self, exe_path: &Path) -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let tr = format!("\"{}\" --minimized", exe_path.display());
         let status = std::process::Command::new("schtasks")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "/Create",
                 "/TN",
@@ -150,7 +158,11 @@ impl SetupOps for WindowsSetupOps {
     }
 
     fn remove_autostart_task(&mut self) -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let _ = std::process::Command::new("schtasks")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["/Delete", "/TN", "ZenoAutostart", "/F"])
             .status();
         Ok(())
@@ -163,7 +175,13 @@ impl SetupOps for WindowsSetupOps {
 }
 
 fn run_reg(args: &[&str]) -> Result<()> {
-    let status = std::process::Command::new("reg").args(args).status()?;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let status = std::process::Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(args)
+        .status()?;
     if !status.success() {
         return Err(WinError::Driver(format!("reg {:?} failed", args)));
     }

@@ -15,6 +15,6 @@ pub mod speedtest_http;
 
 pub use backend::WinDivertBackend;
 pub use error::WinError;
-pub use security::{SingleInstanceGuard, is_safe_install_path, is_user_admin};
+pub use security::{SingleInstanceGuard, is_safe_install_path, is_user_admin, relaunch_elevated};
 pub use setup::{InstallRequest, SetupOps, install_atomic, uninstall_atomic};
 pub use speedtest_http::run_https_speed_test;

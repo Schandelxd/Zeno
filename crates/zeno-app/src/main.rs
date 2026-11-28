@@ -6,7 +6,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,9 +20,42 @@ use zeno_core::state::{AppState, StateManager};
 use zeno_core::strategy::{DecoyMethod, Strategy};
 use zeno_win::driver::stop_windivert_service;
 use zeno_win::setup::{WindowsSetupOps, install_atomic, uninstall_atomic};
-use zeno_win::{InstallRequest, SingleInstanceGuard, WinDivertBackend, run_https_speed_test};
+use zeno_win::{
+    InstallRequest, SingleInstanceGuard, WinDivertBackend, is_user_admin, relaunch_elevated,
+    run_https_speed_test,
+};
 
 slint::include_modules!();
+
+fn installed_config_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("Zeno").join("config.toml"))
+        .unwrap_or_else(|| PathBuf::from("Zeno-data").join("config.toml"))
+}
+
+fn portable_config_path() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    exe_dir.join("Zeno-data").join("config.toml")
+}
+
+fn load_existing_config() -> (ZenoConfig, bool) {
+    let inst_path = installed_config_path();
+    if inst_path.exists()
+        && let Ok(cfg) = ZenoConfig::load(&inst_path)
+    {
+        return (cfg, false);
+    }
+    let port_path = portable_config_path();
+    if port_path.exists()
+        && let Ok(cfg) = ZenoConfig::load(&port_path)
+    {
+        return (cfg, false);
+    }
+    (ZenoConfig::default(), true)
+}
 
 fn config_path(cfg: &ZenoConfig) -> PathBuf {
     cfg.data_dir().join("config.toml")
@@ -222,10 +255,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter("zeno=info")
         .init();
 
-    let default_cfg = ZenoConfig::default();
-    let cfg_file = config_path(&default_cfg);
-    let first_run = !cfg_file.exists() && !cfg!(feature = "preview");
-    let cfg = ZenoConfig::load(&cfg_file).unwrap_or(default_cfg);
+    let (cfg, mut first_run) = if cfg!(feature = "preview") {
+        (ZenoConfig::default(), false)
+    } else {
+        load_existing_config()
+    };
+    if std::env::args().any(|a| a == "--install-prompt") {
+        first_run = true;
+    }
+    let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
 
     let logs_rc = Rc::new(RefCell::new(LogBuffer::default()));
     let state_mgr = Rc::new(RefCell::new(StateManager::new(
@@ -241,6 +279,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new()?;
     if first_run {
         app.set_current_page(SharedString::from("firstrun"));
+    } else if start_minimized_arg || cfg.start_minimized {
+        app.window().set_minimized(true);
     }
 
     let is_installed = matches!(cfg.install_mode, InstallMode::Installed { .. });
@@ -325,6 +365,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     logs_b.push("Bypass stopped");
                 }
             } else {
+                if !cfg!(feature = "preview") && !is_user_admin() {
+                    match relaunch_elevated("") {
+                        Ok(true) => {
+                            let _ = slint::quit_event_loop();
+                            return;
+                        }
+                        _ => {
+                            mgr_b.on_error(
+                                "Administrator permission is required for the WinDivert driver.",
+                            );
+                            logs_b.push("Elevation declined by user");
+                            sync_ui(&app, &mgr_b, &logs_b);
+                            return;
+                        }
+                    }
+                }
                 mgr_b.start();
                 logs_b.push("Bypass starting");
                 sync_ui(&app, &mgr_b, &logs_b);
@@ -595,15 +651,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_copy_logs(move || {
             let Some(app) = app_weak.upgrade() else { return };
             let text = logs.borrow().format_all();
-            let _ = std::process::Command::new("clip")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        stdin.write_all(text.as_bytes())?;
-                    }
-                    child.wait()
-                });
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("clip")
+                    .creation_flags(0x0800_0000)
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .and_then(|mut child| {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            stdin.write_all(text.as_bytes())?;
+                        }
+                        child.wait()
+                    });
+            }
             app.set_log_feedback(SharedString::from("Copied to clipboard"));
         });
     }
@@ -615,24 +676,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.on_setup_continue(move || {
             let Some(app) = app_weak.upgrade() else { return };
             if app.get_pick_install() {
+                if !cfg!(feature = "preview") && !is_user_admin() {
+                    match relaunch_elevated("--install-prompt") {
+                        Ok(true) => {
+                            let _ = slint::quit_event_loop();
+                            return;
+                        }
+                        _ => {
+                            app.set_setup_error(SharedString::from(
+                                "Administrator permission was declined. Choose Portable or try again.",
+                            ));
+                            return;
+                        }
+                    }
+                }
+
                 let target = PathBuf::from(app.get_install_path().to_string());
                 let Ok(exe) = std::env::current_exe() else { return };
                 let req = InstallRequest {
                     target_dir: target.clone(),
-                    source_exe: exe,
+                    source_exe: exe.clone(),
                     create_shortcut: app.get_create_shortcut(),
                     enable_autostart: app.get_enable_autostart(),
                     version: "0.1.0".to_owned(),
                 };
                 let mut ops = WindowsSetupOps;
                 match install_atomic(&mut ops, &req) {
-                    Ok(_) => {
+                    Ok(installed_exe) => {
+                        // Copy optional vendor/ files next to the setup exe into the install folder
+                        if let Some(src_dir) = exe.parent() {
+                            let src_vendor = src_dir.join("vendor");
+                            let dst_vendor = target.join("vendor");
+                            if src_vendor.exists() {
+                                let _ = std::fs::create_dir_all(&dst_vendor);
+                                for f in ["WinDivert.dll", "WinDivert64.sys"] {
+                                    let sf = src_vendor.join(f);
+                                    if sf.exists() {
+                                        let _ = std::fs::copy(&sf, dst_vendor.join(f));
+                                    }
+                                }
+                            }
+                        }
+
                         let mut cfg_b = cfg_rc.borrow_mut();
                         cfg_b.install_mode = InstallMode::Installed {
                             path: target.to_string_lossy().into_owned(),
                         };
                         cfg_b.autostart = app.get_enable_autostart();
                         let _ = cfg_b.save(&config_path(&cfg_b));
+
+                        // Launch the newly installed Zeno.exe and exit the setup instance
+                        if installed_exe != exe && !cfg!(feature = "preview") {
+                            let _ = std::process::Command::new(&installed_exe).spawn();
+                            let _ = slint::quit_event_loop();
+                            return;
+                        }
+
                         app.set_is_installed(true);
                         app.set_autostart(cfg_b.autostart);
                         app.set_current_page(SharedString::from("home"));

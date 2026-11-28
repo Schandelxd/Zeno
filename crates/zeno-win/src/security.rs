@@ -67,9 +67,13 @@ pub fn is_safe_install_path(path: &Path) -> Result<()> {
 /// SYSTEM & Administrators: Full Control; Users: Read & Execute only (if `allow_users_rx` is true).
 #[cfg(windows)]
 pub fn apply_restricted_acl(dir: &Path, allow_users_rx: bool) -> Result<()> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let mut cmd = Command::new("icacls");
-    cmd.arg(dir)
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg(dir)
         .arg("/inheritance:r")
         .arg("/grant:r")
         .arg("SYSTEM:(OI)(CI)F")
@@ -86,6 +90,44 @@ pub fn apply_restricted_acl(dir: &Path, allow_users_rx: bool) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Re-launch the current executable with UAC elevation (`runas`).
+/// Returns `Ok(true)` if elevated launch succeeded, `Ok(false)` if the user declined UAC.
+#[cfg(windows)]
+pub fn relaunch_elevated(args: &str) -> Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe()?;
+    let wide_verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let wide_exe: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide_args: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: All strings are valid null-terminated UTF-16 buffers.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            wide_verb.as_ptr(),
+            wide_exe.as_ptr(),
+            wide_args.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+
+    // ShellExecuteW returns > 32 on success; 5/1223 indicate access denied / UAC cancelled.
+    if res > 32 {
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_elevated(_args: &str) -> Result<bool> {
+    Ok(false)
 }
 
 #[cfg(not(windows))]
