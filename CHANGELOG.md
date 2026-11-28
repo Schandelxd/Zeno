@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.8 (2026-11-28)
+- Wired `on_close_requested` so closing via Alt+F4 or Taskbar also hides Zeno to the Windows system tray when `close_to_tray` is enabled, keeping the bypass running in the background.
+- Added `#[serde(default)]` backwards-compatible config migration and guarded the 90s health timer during active TTL searches.
+
 ## v0.2.7 (2026-11-28)
 - Fixed TTL search getting stuck on "Finding the best settings... Testing TTL 1 to 12" by driving `on_ttl_result` across TTL 1–12 on a non-blocking background probe loop.
 - Replaced Unicode close/minimize glyphs in the custom titlebar and site rows with crisp SVG paths so no missing-glyph box renders.

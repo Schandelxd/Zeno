@@ -27,20 +27,33 @@ pub enum InstallMode {
     Installed { path: String },
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_speed_host() -> String {
+    DEFAULT_SPEED_TEST_HOST.to_owned()
+}
+
 /// Top-level Zeno configuration persisted as TOML.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ZenoConfig {
     pub strategy: Strategy,
+    #[serde(default = "default_true")]
     pub strategy_auto: bool,
     pub sites: Vec<String>,
     pub check_interval_secs: u64,
     pub autostart: bool,
+    #[serde(default)]
     pub auto_enable_on_launch: bool,
     pub start_minimized: bool,
+    #[serde(default = "default_true")]
     pub close_to_tray: bool,
     pub theme: Theme,
     pub install_mode: InstallMode,
+    #[serde(default = "default_speed_host")]
     pub speed_test_host: String,
+    #[serde(default)]
     pub last_speed_test: Option<SpeedTestResult>,
 }
 

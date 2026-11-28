@@ -387,6 +387,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = slint::quit_event_loop();
         });
     }
+    {
+        let app_weak = app.as_weak();
+        let be = Rc::clone(&backend);
+        let cfg_rc = Rc::clone(&config_rc);
+        app.window().on_close_requested(move || {
+            if cfg_rc.borrow().close_to_tray
+                && let Some(a) = app_weak.upgrade()
+            {
+                let _ = a.hide();
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            let _ = be.borrow_mut().stop();
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
 
     // System tray integration
     let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayEvent>();
@@ -961,7 +976,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            if !be.borrow().is_running() {
+            if !be.borrow().is_running() || mgr.borrow().state == AppState::Searching {
                 return;
             }
             let mut mgr_b = mgr.borrow_mut();
