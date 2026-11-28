@@ -1,51 +1,93 @@
 # Zeno
 
-A tiny, fast, self-contained Windows x64 application written in Rust that gets HTTPS sites past networks that block by site name (SNI) in the TLS ClientHello.
+A tiny, fast, self-contained Windows x64 application written in Rust that gets HTTPS sites (Steam, Reddit, Instagram, GOG, Epic, etc.) past networks that filter by site name (**SNI**) in the TLS ClientHello.
 
 > [!NOTE]
-> Zeno is **not** a VPN. It doesn't route your traffic through another server or add encryption. Your network still sees which servers you connect to, and Zeno does not bypass IP blocks. Use only where lawful.
+> Zeno is **not** a VPN. It does not route your traffic through external servers, add encryption, or hide destination IP addresses. It only prevents network middleboxes from acting on the plaintext SNI field, and it cannot bypass IP-level blocks. Use only where lawful.
 
 ---
 
 ## How it works
 
-1. Firewalls inspect the plaintext SNI field in the first TLS ClientHello and reset blocked hostnames.
-2. Zeno sends a **decoy ClientHello** with a harmless SNI (`www.google.com`) that is discarded before reaching the server (via a **bad TCP checksum** or a **low TTL**), followed by the **real ClientHello in fragments** on the same connection.
-3. Default strategy matches GoodbyeDPI `-e 2 --reverse-frag --max-payload --wrong-chksum`.
-4. **Health check** every 90s (configurable `30 s` / `90 s` / `5 min`) probes your test sites (`steampowered.com`, `reddit.com`, `instagram.com` by default) and classifies each as **Passed**, **Blocked**, or **Unreachable** (IP block).
-5. On **Blocked**, Zeno searches TTL `1–12` and keeps the first that passes, or restores the previous strategy with a warning.
-6. **On-demand speed test** uses `speed.cloudflare.com` (`/__down` and `/__up`) over HTTPS only when you press **Run test**.
+1. **The Problem (SNI Filtering):**  
+   Even over HTTPS, the first packet of a TLS connection (`ClientHello`) contains the destination hostname in plaintext inside the **Server Name Indication (SNI)** extension. Campus and ISP middleboxes inspect this packet and inject a TCP `RST` (or drop it) when the hostname is blocklisted.
+
+2. **The Bypass (Decoy + Fragmentation):**  
+   When Zeno intercepts an outbound `TCP/443` `ClientHello` via WinDivert, it:
+   - Injects a **decoy `ClientHello`** carrying a harmless SNI (default: `www.google.com`) that is intentionally discarded before reaching the destination server — either via a **bad TCP checksum** (`--wrong-chksum`) or a **low IP TTL** (`1–12`) that expires after passing the firewall.
+   - Splits the **real `ClientHello`** into fragments (`SplitPosition::Offset(2)`), optionally sent in **reverse order** (`--reverse-frag`).
+   - The middlebox judges the connection by the decoy and lets the fragments pass; the destination server ignores the invalid decoy and reassembles the real `ClientHello`.
+
+   Default strategy: `-e 2 --reverse-frag --max-payload --wrong-chksum`.
+
+3. **Automatic Health Check & TTL Tuning:**  
+   Every **90 seconds** (configurable: `30 s`, `90 s`, `5 min`), Zeno sends a real TLS `ClientHello` probe to your configured test sites (`steampowered.com`, `reddit.com`, `instagram.com` by default) and classifies each site:
+   - **Passed:** Server replied with a TLS response.
+   - **Blocked:** Connection was reset or timed out → Zeno automatically searches TTL values **1 to 12** and adopts the first TTL that passes (or restores the previous strategy with a warning if none pass).
+   - **Unreachable:** TCP connection failed completely (IP block or offline — TTL search cannot fix this).
+
+4. **On-Demand Speed Test:**  
+   In the Home screen, pressing **Run test** measures ping, download, and upload against `speed.cloudflare.com` (`/__down` and `/__up`) over HTTPS using Windows WinHTTP (OS certificate validation always on, bounded to 15 s / 100 MB, cancellable). It **never** runs automatically or in the background.
 
 ---
 
 ## Setup & Modes
 
-- **Install:** Default `C:\Program Files\Zeno` with restrictive ACL (`SYSTEM`/`Administrators` full control, `Users` read/execute), optional Start menu shortcut, optional Task Scheduler autostart, and `Settings > Apps` uninstall entry (`Zeno.exe --uninstall`).
-- **Portable:** Writes only to `Zeno-data/` beside the exe. No registry entries, no Start menu shortcut, no autostart task.
+Download `zeno.exe` from the [Releases](https://github.com/Schandelxd/Zeno/releases) page and verify its SHA-256 hash.
+
+On first launch, choose how Zeno runs on your PC:
+- **Install:** Installs to `C:\Program Files\Zeno` (customizable) with a restrictive ACL (`SYSTEM` and `Administrators` Full Control, `Users` Read & Execute only), optional Start menu shortcut, optional Task Scheduler autostart (`Zeno.exe --minimized`), and an uninstall entry in **Settings > Apps** (`Zeno.exe --uninstall`).
+- **Portable:** Writes only to a `Zeno-data` folder beside the executable. No registry entries, no Start menu shortcut, no scheduled task, and stops the WinDivert driver service on exit.
+
+> [!IMPORTANT]
+> Zeno requires **WinDivert** (`WinDivert.dll` and `WinDivert64.sys`, LGPLv3) in the `vendor/` folder beside `zeno.exe` for live packet interception.
+> Because release binaries are unsigned, **Windows SmartScreen** may show an "Unknown publisher" warning on first run — always verify the published SHA-256 checksum before running.
+
+---
+
+## Architecture
+
+```text
+zeno/
+  crates/
+    zeno-core/   # Platform-independent TLS ClientHello parser, decoy builder,
+                 # fragmenter, strategy, health check, TTL search, config (#![forbid(unsafe_code)])
+    zeno-win/    # WinDivert FFI, packet manipulation, ACL/path validation,
+                 # atomic Install/Uninstall, WinHTTP speed test
+    zeno-app/    # Slint UI (light & dark themes), Setup flow, preview mode
+  vendor/        # WinDivert licenses & runtime binaries
+```
 
 ---
 
 ## Build & Test
 
 ```sh
-cargo test --lib --workspace       # unit tests (no admin needed)
-cargo test -p zeno-core --test mock_middlebox
-cargo build -p zeno-app --features preview   # UI-only build, no admin, no network
-cargo build --release --locked     # target/release/zeno.exe
+cargo test --lib --workspace                   # Unit tests (no admin required)
+cargo test -p zeno-core --test mock_middlebox  # Local mock-middlebox integration test
+cargo build -p zeno-app --features preview     # UI-only build (no admin, no network)
+cargo build --release --locked                 # Release binary: target/release/zeno.exe
 ```
 
-### Code Signing & SmartScreen
-If the release executable is not signed with an Authenticode certificate, Windows SmartScreen will show an "Unknown publisher" warning on first launch. Always verify the published SHA-256 checksum before running:
+Verify the release hash:
 
 ```powershell
-Get-FileHash zeno.exe -Algorithm SHA256
+Get-FileHash target\release\zeno.exe -Algorithm SHA256
 ```
+
+---
+
+## Security & Privacy
+
+- **100% On-Device:** No accounts, no telemetry, no analytics, no auto-update pings.
+- **Privacy-Safe Logs:** Bounded 500-entry log buffer containing only timestamps, test site hostnames, and bypass states — never user traffic, URLs, or IPs.
+- See [SECURITY.md](SECURITY.md) for the full threat model and [DEPENDENCIES.md](DEPENDENCIES.md) for all audited crates.
 
 ---
 
 ## Licenses
 
-- Zeno: [MIT](LICENSE)
-- GoodbyeDPI techniques: Apache-2.0 ([vendor/LICENSE-GoodbyeDPI.txt](vendor/LICENSE-GoodbyeDPI.txt))
-- WinDivert: LGPLv3 ([vendor/LICENSE-WinDivert.txt](vendor/LICENSE-WinDivert.txt))
-- Full third-party attributions: [NOTICE](NOTICE) and [DEPENDENCIES.md](DEPENDENCIES.md)
+- **Zeno:** [MIT License](LICENSE)
+- **GoodbyeDPI techniques:** Apache-2.0 ([vendor/LICENSE-GoodbyeDPI.txt](vendor/LICENSE-GoodbyeDPI.txt))
+- **WinDivert:** LGPLv3 ([vendor/LICENSE-WinDivert.txt](vendor/LICENSE-WinDivert.txt))
+- Full attributions: [NOTICE](NOTICE)
