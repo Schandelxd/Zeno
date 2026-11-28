@@ -1,0 +1,5 @@
+/target
+/vendor/*.dll
+/vendor/*.sys
+*.pdb
+Zeno-data/

@@ -1,0 +1,16 @@
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+(Full Apache 2.0 text available at https://www.apache.org/licenses/LICENSE-2.0)
+
+GoodbyeDPI
+Copyright (c) ValdikSS
+https://github.com/ValdikSS/GoodbyeDPI
+
+Licensed under the Apache License, Version 2.0.
+See https://www.apache.org/licenses/LICENSE-2.0 for the full text.
+
+Zeno implements desync techniques documented in GoodbyeDPI's README and
+command-line help. No source code was copied.

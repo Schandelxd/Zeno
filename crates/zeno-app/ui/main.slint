@@ -1,0 +1,1024 @@
+import { Button, VerticalBox, HorizontalBox, ListView, LineEdit, Switch, ComboBox, ScrollView } from "std-widgets.slint";
+
+// ============ Design Tokens ============
+global Theme {
+    in-out property <bool> dark-mode: true;
+    out property <color> bg-primary: dark-mode ? #0F0F14 : #F7F7FA;
+    out property <color> bg-secondary: dark-mode ? #1A1A24 : #FFFFFF;
+    out property <color> bg-tertiary: dark-mode ? #24243A : #EFEFF5;
+    out property <color> accent: #7C3AED;
+    out property <color> accent-hover: #6D28D9;
+    out property <color> text-primary: dark-mode ? #F1F1F6 : #111827;
+    out property <color> text-secondary: dark-mode ? #9CA3AF : #4B5563;
+    out property <color> text-muted: dark-mode ? #6B7280 : #9CA3AF;
+    out property <color> success: #10B981;
+    out property <color> warning: #F59E0B;
+    out property <color> error: #EF4444;
+    out property <color> border: dark-mode ? #2D2D44 : #E5E7EB;
+
+    out property <length> radius-sm: 8px;
+    out property <length> radius-md: 16px;
+    out property <length> radius-lg: 24px;
+    out property <length> spacing-xs: 4px;
+    out property <length> spacing-sm: 8px;
+    out property <length> spacing-md: 16px;
+    out property <length> spacing-lg: 24px;
+    out property <length> spacing-xl: 32px;
+}
+
+export struct SiteStatus {
+    name: string,
+    status: string,
+    latency-ms: int,
+}
+
+component NavTab inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> active;
+    callback clicked();
+
+    width: 64px;
+    height: 56px;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        padding: 4px;
+
+        Text {
+            text: icon;
+            font-size: 18px;
+            horizontal-alignment: center;
+            color: active ? Theme.accent : Theme.text-muted;
+            animate color { duration: 180ms; easing: ease-out; }
+        }
+        Text {
+            text: label;
+            font-size: 10px;
+            font-weight: active ? 600 : 400;
+            horizontal-alignment: center;
+            color: active ? Theme.accent : Theme.text-muted;
+            animate color { duration: 180ms; easing: ease-out; }
+        }
+    }
+
+    TouchArea {
+        clicked => { root.clicked(); }
+        mouse-cursor: pointer;
+    }
+}
+
+component HomeView inherits VerticalLayout {
+    in property <string> app-state;
+    in property <string> status-text;
+    in property <string> last-check-time;
+    in property <string> warning-text;
+    in property <[SiteStatus]> sites;
+    in property <color> power-color;
+    in property <float> power-glow-opacity;
+    in property <bool> is-active;
+    callback toggle-bypass();
+
+    alignment: start;
+    padding: Theme.spacing-lg;
+    spacing: Theme.spacing-md;
+
+    Text {
+        text: "Zeno";
+        font-size: 28px;
+        font-weight: 700;
+        color: Theme.text-primary;
+        horizontal-alignment: center;
+    }
+
+    Rectangle { height: Theme.spacing-lg; }
+
+    // Power Button
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            height: 180px;
+            width: 180px;
+            border-radius: 90px;
+            background: Theme.bg-secondary;
+
+            Rectangle {
+                width: 204px;
+                height: 204px;
+                x: -12px;
+                y: -12px;
+                border-radius: 102px;
+                background: power-color;
+                opacity: power-glow-opacity;
+                animate opacity { duration: 220ms; easing: ease-out; }
+            }
+
+            Rectangle {
+                width: 160px;
+                height: 160px;
+                x: 10px;
+                y: 10px;
+                border-radius: 80px;
+                background: Theme.bg-primary;
+                border-width: 3px;
+                border-color: power-color;
+                animate border-color { duration: 220ms; easing: ease-out; }
+
+                Text {
+                    text: is-active ? "ON" : "OFF";
+                    font-size: 28px;
+                    font-weight: 700;
+                    letter-spacing: 2px;
+                    color: power-color;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    animate color { duration: 220ms; easing: ease-out; }
+                }
+            }
+
+            TouchArea {
+                clicked => { root.toggle-bypass(); }
+                mouse-cursor: pointer;
+            }
+        }
+    }
+
+    Text {
+        text: status-text;
+        font-size: 18px;
+        font-weight: 600;
+        color: power-color;
+        horizontal-alignment: center;
+        animate color { duration: 220ms; easing: ease-out; }
+    }
+
+    if warning-text != "": Text {
+        text: warning-text;
+        font-size: 12px;
+        color: Theme.warning;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+
+    if last-check-time != "": Text {
+        text: "Last check: " + last-check-time;
+        font-size: 12px;
+        color: Theme.text-muted;
+        horizontal-alignment: center;
+    }
+
+    Rectangle { vertical-stretch: 1; }
+
+    if sites.length > 0: Rectangle {
+        background: Theme.bg-secondary;
+        border-radius: Theme.radius-md;
+        border-width: 1px;
+        border-color: Theme.border;
+        height: min(sites.length * 44px + 16px, 200px);
+        clip: true;
+
+        ScrollView {
+            VerticalLayout {
+                padding: Theme.spacing-sm;
+                spacing: Theme.spacing-xs;
+
+                for site[i] in sites: Rectangle {
+                    height: 36px;
+                    background: Theme.bg-tertiary;
+                    border-radius: Theme.radius-sm;
+
+                    HorizontalLayout {
+                        padding-left: Theme.spacing-md;
+                        padding-right: Theme.spacing-md;
+                        alignment: space-between;
+
+                        Text {
+                            text: site.name;
+                            font-size: 13px;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.spacing-xs;
+                            alignment: end;
+
+                            if site.latency-ms > 0: Text {
+                                text: site.latency-ms + "ms";
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: site.status == "passed" ? "✓" :
+                                      site.status == "blocked" ? "✕" :
+                                      site.status == "unreachable" ? "!" : "●";
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: site.status == "passed" ? Theme.success :
+                                       site.status == "blocked" ? Theme.error :
+                                       site.status == "unreachable" ? Theme.warning : Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component SitesView inherits VerticalLayout {
+    in property <[SiteStatus]> sites;
+    in-out property <string> new-site-input;
+    callback add-site(string);
+    callback remove-site(int);
+
+    padding: Theme.spacing-lg;
+    spacing: Theme.spacing-md;
+
+    Text {
+        text: "Test Sites";
+        font-size: 24px;
+        font-weight: 700;
+        color: Theme.text-primary;
+    }
+
+    Text {
+        text: "Sites checked periodically to verify bypass is working";
+        font-size: 13px;
+        color: Theme.text-secondary;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: Theme.spacing-sm;
+
+        LineEdit {
+            horizontal-stretch: 1;
+            text <=> new-site-input;
+            placeholder-text: "example.com";
+            font-size: 14px;
+        }
+
+        Rectangle {
+            width: 44px;
+            height: 40px;
+            background: Theme.accent;
+            border-radius: Theme.radius-sm;
+
+            Text {
+                text: "+";
+                font-size: 22px;
+                color: #FFFFFF;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            TouchArea {
+                clicked => {
+                    if new-site-input != "" {
+                        root.add-site(new-site-input);
+                        new-site-input = "";
+                    }
+                }
+                mouse-cursor: pointer;
+            }
+        }
+    }
+
+    ScrollView {
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            spacing: Theme.spacing-sm;
+
+            for site[i] in sites: Rectangle {
+                height: 52px;
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                HorizontalLayout {
+                    padding-left: Theme.spacing-md;
+                    padding-right: Theme.spacing-sm;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: site.name;
+                            font-size: 14px;
+                            color: Theme.text-primary;
+                        }
+                        Text {
+                            text: site.status == "passed" ? "Passed" :
+                                  site.status == "blocked" ? "Blocked" :
+                                  site.status == "unreachable" ? "Unreachable" : "Not checked";
+                            font-size: 11px;
+                            color: site.status == "passed" ? Theme.success :
+                                   site.status == "blocked" ? Theme.error :
+                                   site.status == "unreachable" ? Theme.warning : Theme.text-muted;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 36px;
+                        height: 36px;
+                        border-radius: Theme.radius-sm;
+
+                        Text {
+                            text: "✕";
+                            font-size: 15px;
+                            color: Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        TouchArea {
+                            clicked => { root.remove-site(i); }
+                            mouse-cursor: pointer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+component StrategyView inherits VerticalLayout {
+    in-out property <string> strategy-mode;
+    in-out property <int> split-offset;
+    in-out property <bool> reverse-frag;
+    in-out property <bool> max-payload;
+    in-out property <string> decoy-method;
+    in-out property <int> ttl-value;
+    in-out property <string> decoy-sni;
+    callback save-strategy();
+
+    padding: Theme.spacing-lg;
+    spacing: Theme.spacing-md;
+
+    Text {
+        text: "Strategy";
+        font-size: 24px;
+        font-weight: 700;
+        color: Theme.text-primary;
+    }
+
+    Text {
+        text: "How Zeno bypasses SNI filtering";
+        font-size: 13px;
+        color: Theme.text-secondary;
+    }
+
+    ScrollView {
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            spacing: Theme.spacing-md;
+
+            Rectangle {
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+                height: 56px;
+
+                HorizontalLayout {
+                    padding: Theme.spacing-md;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Mode";
+                        font-size: 15px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    ComboBox {
+                        model: ["Auto", "Manual"];
+                        current-value <=> strategy-mode;
+                        width: 120px;
+                    }
+                }
+            }
+
+            if strategy-mode == "Manual": VerticalLayout {
+                spacing: Theme.spacing-sm;
+
+                Rectangle {
+                    background: Theme.bg-secondary;
+                    border-radius: Theme.radius-md;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    height: 56px;
+
+                    HorizontalLayout {
+                        padding: Theme.spacing-md;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Decoy Method";
+                            font-size: 14px;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        ComboBox {
+                            model: ["wrong-checksum", "low-ttl"];
+                            current-value <=> decoy-method;
+                            width: 160px;
+                        }
+                    }
+                }
+
+                if decoy-method == "low-ttl": Rectangle {
+                    background: Theme.bg-secondary;
+                    border-radius: Theme.radius-md;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    height: 56px;
+
+                    HorizontalLayout {
+                        padding: Theme.spacing-md;
+                        alignment: space-between;
+
+                        Text {
+                            text: "TTL Value (1–12)";
+                            font-size: 14px;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: ttl-value;
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    background: Theme.bg-secondary;
+                    border-radius: Theme.radius-md;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    height: 56px;
+
+                    HorizontalLayout {
+                        padding: Theme.spacing-md;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Reverse Fragment Order";
+                            font-size: 14px;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        Switch {
+                            checked <=> reverse-frag;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    background: Theme.bg-secondary;
+                    border-radius: Theme.radius-md;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    height: 56px;
+
+                    HorizontalLayout {
+                        padding: Theme.spacing-md;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Max Payload";
+                            font-size: 14px;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        Switch {
+                            checked <=> max-payload;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    background: Theme.bg-secondary;
+                    border-radius: Theme.radius-md;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    height: 56px;
+
+                    HorizontalLayout {
+                        padding: Theme.spacing-md;
+                        alignment: space-between;
+
+                        Text {
+                            text: "Decoy SNI";
+                            font-size: 14px;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+
+                        LineEdit {
+                            text <=> decoy-sni;
+                            width: 170px;
+                            font-size: 13px;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 48px;
+                background: Theme.accent;
+                border-radius: Theme.radius-md;
+
+                Text {
+                    text: "Save Strategy";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: #FFFFFF;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => { root.save-strategy(); }
+                    mouse-cursor: pointer;
+                }
+            }
+        }
+    }
+}
+
+component SettingsView inherits VerticalLayout {
+    in-out property <bool> autostart;
+    in-out property <int> check-interval;
+    in property <string> version-text;
+    in property <string> install-mode-text;
+    callback save-settings();
+
+    padding: Theme.spacing-lg;
+    spacing: Theme.spacing-md;
+
+    Text {
+        text: "Settings";
+        font-size: 24px;
+        font-weight: 700;
+        color: Theme.text-primary;
+    }
+
+    ScrollView {
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            spacing: Theme.spacing-sm;
+
+            Rectangle {
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+                height: 56px;
+
+                HorizontalLayout {
+                    padding: Theme.spacing-md;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Dark Theme";
+                        font-size: 15px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Switch {
+                        checked <=> Theme.dark-mode;
+                    }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+                height: 56px;
+
+                HorizontalLayout {
+                    padding: Theme.spacing-md;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Start with Windows";
+                        font-size: 15px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Switch {
+                        checked <=> autostart;
+                    }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+                height: 56px;
+
+                HorizontalLayout {
+                    padding: Theme.spacing-md;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Check Interval";
+                        font-size: 15px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: check-interval + "s";
+                        font-size: 14px;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+                height: 56px;
+
+                HorizontalLayout {
+                    padding: Theme.spacing-md;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Mode";
+                        font-size: 15px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: install-mode-text;
+                        font-size: 14px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+                height: 56px;
+
+                HorizontalLayout {
+                    padding: Theme.spacing-md;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Version";
+                        font-size: 15px;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: version-text;
+                        font-size: 14px;
+                        color: Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 48px;
+                background: Theme.accent;
+                border-radius: Theme.radius-md;
+
+                Text {
+                    text: "Save Settings";
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: #FFFFFF;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                TouchArea {
+                    clicked => { root.save-settings(); }
+                    mouse-cursor: pointer;
+                }
+            }
+        }
+    }
+}
+
+component AboutView inherits VerticalLayout {
+    in property <string> version-text;
+
+    padding: Theme.spacing-lg;
+    spacing: Theme.spacing-md;
+
+    Text {
+        text: "About Zeno";
+        font-size: 24px;
+        font-weight: 700;
+        color: Theme.text-primary;
+    }
+
+    ScrollView {
+        vertical-stretch: 1;
+
+        VerticalLayout {
+            spacing: Theme.spacing-md;
+
+            Rectangle {
+                height: 72px;
+                Text {
+                    text: "Z";
+                    font-size: 48px;
+                    font-weight: 800;
+                    color: Theme.accent;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                text: "Zeno " + version-text;
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.text-primary;
+                horizontal-alignment: center;
+            }
+
+            Text {
+                text: "TLS SNI bypass for Windows";
+                font-size: 13px;
+                color: Theme.text-secondary;
+                horizontal-alignment: center;
+            }
+
+            Rectangle {
+                background: #F59E0B20;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: #F59E0B40;
+
+                VerticalLayout {
+                    padding: Theme.spacing-md;
+                    spacing: Theme.spacing-xs;
+
+                    Text {
+                        text: "⚠ Not a VPN";
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: Theme.warning;
+                    }
+                    Text {
+                        text: "Zeno does not encrypt traffic or hide destination IPs. It only prevents firewalls from acting on the site name (SNI). It does not bypass IP blocks. Use only where lawful.";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: Theme.spacing-md;
+                    spacing: Theme.spacing-sm;
+
+                    Text {
+                        text: "Licenses";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: "Zeno — MIT License";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    Text {
+                        text: "GoodbyeDPI techniques — Apache 2.0";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    Text {
+                        text: "WinDivert — LGPLv3";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                    Text {
+                        text: "Slint — Royalty-free / GPLv3";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                    }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-secondary;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: Theme.spacing-md;
+                    spacing: Theme.spacing-xs;
+
+                    Text {
+                        text: "Privacy";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.text-primary;
+                    }
+                    Text {
+                        text: "Everything happens on your device. No accounts, no servers, no telemetry, no update pings.";
+                        font-size: 12px;
+                        color: Theme.text-secondary;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component App inherits Window {
+    title: "Zeno";
+    min-width: 420px;
+    min-height: 640px;
+    preferred-width: 440px;
+    preferred-height: 720px;
+    background: Theme.bg-primary;
+
+    in-out property <string> app-state: "off";
+    in-out property <string> status-text: "Bypass is off";
+    in-out property <string> warning-text: "";
+    in-out property <string> last-check-time: "";
+    in-out property <[SiteStatus]> sites: [];
+    in-out property <string> current-page: "home";
+    in-out property <bool> autostart: false;
+    in-out property <int> check-interval: 90;
+    in-out property <string> install-mode-text: "Portable";
+    in-out property <string> strategy-mode: "Auto";
+    in-out property <string> version-text: "v0.1.0";
+
+    in-out property <int> split-offset: 2;
+    in-out property <bool> reverse-frag: true;
+    in-out property <bool> max-payload: true;
+    in-out property <string> decoy-method: "wrong-checksum";
+    in-out property <int> ttl-value: 4;
+    in-out property <string> decoy-sni: "www.google.com";
+    in-out property <string> new-site-input: "";
+
+    callback toggle-bypass();
+    callback add-site(string);
+    callback remove-site(int);
+    callback save-settings();
+    callback save-strategy();
+
+    property <color> power-color:
+        app-state == "on" ? Theme.success :
+        app-state == "starting" || app-state == "searching" ? Theme.accent :
+        app-state == "blocked" || app-state == "error" ? Theme.error :
+        app-state == "unreachable" ? Theme.warning :
+        Theme.text-muted;
+
+    property <float> power-glow-opacity:
+        app-state == "on" ? 0.25 :
+        app-state == "starting" || app-state == "searching" ? 0.45 :
+        0.0;
+
+    property <bool> is-active: app-state == "on" || app-state == "starting" || app-state == "searching";
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.bg-primary;
+
+            if current-page == "home": HomeView {
+                app-state: root.app-state;
+                status-text: root.status-text;
+                warning-text: root.warning-text;
+                last-check-time: root.last-check-time;
+                sites: root.sites;
+                power-color: root.power-color;
+                power-glow-opacity: root.power-glow-opacity;
+                is-active: root.is-active;
+                toggle-bypass => { root.toggle-bypass(); }
+            }
+
+            if current-page == "sites": SitesView {
+                sites: root.sites;
+                new-site-input <=> root.new-site-input;
+                add-site(s) => { root.add-site(s); }
+                remove-site(i) => { root.remove-site(i); }
+            }
+
+            if current-page == "strategy": StrategyView {
+                strategy-mode <=> root.strategy-mode;
+                split-offset <=> root.split-offset;
+                reverse-frag <=> root.reverse-frag;
+                max-payload <=> root.max-payload;
+                decoy-method <=> root.decoy-method;
+                ttl-value <=> root.ttl-value;
+                decoy-sni <=> root.decoy-sni;
+                save-strategy => { root.save-strategy(); }
+            }
+
+            if current-page == "settings": SettingsView {
+                autostart <=> root.autostart;
+                check-interval <=> root.check-interval;
+                install-mode-text: root.install-mode-text;
+                version-text: root.version-text;
+                save-settings => { root.save-settings(); }
+            }
+
+            if current-page == "about": AboutView {
+                version-text: root.version-text;
+            }
+        }
+
+        Rectangle {
+            height: 64px;
+            background: Theme.bg-secondary;
+
+            Rectangle {
+                height: 1px;
+                y: 0;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: Theme.spacing-md;
+                padding-right: Theme.spacing-md;
+                alignment: space-around;
+
+                NavTab {
+                    label: "Home";
+                    icon: "⚡";
+                    active: current-page == "home";
+                    clicked => { current-page = "home"; }
+                }
+                NavTab {
+                    label: "Sites";
+                    icon: "🌐";
+                    active: current-page == "sites";
+                    clicked => { current-page = "sites"; }
+                }
+                NavTab {
+                    label: "Strategy";
+                    icon: "⚙";
+                    active: current-page == "strategy";
+                    clicked => { current-page = "strategy"; }
+                }
+                NavTab {
+                    label: "Settings";
+                    icon: "☰";
+                    active: current-page == "settings";
+                    clicked => { current-page = "settings"; }
+                }
+                NavTab {
+                    label: "About";
+                    icon: "ℹ";
+                    active: current-page == "about";
+                    clicked => { current-page = "about"; }
+                }
+            }
+        }
+    }
+}

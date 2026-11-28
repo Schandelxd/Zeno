@@ -1,0 +1,34 @@
+NOTICE
+
+This project includes techniques inspired by and documented in the following
+open-source projects. No source code was copied; implementation is clean-room
+from public documentation.
+
+================================================================================
+
+GoodbyeDPI
+https://github.com/ValdikSS/GoodbyeDPI
+
+Copyright (c) ValdikSS
+Licensed under the Apache License, Version 2.0
+
+The desync techniques (decoy ClientHello, TCP fragmentation, wrong checksum,
+TTL manipulation) are implemented from the technique documentation and
+command-line flag descriptions. See vendor/LICENSE-GoodbyeDPI.txt for the
+full Apache 2.0 license text.
+
+================================================================================
+
+WinDivert
+https://github.com/basil00/WinDivert
+https://reqrypt.org/windivert-doc.html
+
+Copyright (c) basil00
+Licensed under LGPLv3 (or GPLv2, at your option); used here under LGPLv3.
+
+WinDivert is used as a dynamically-loaded library. The WinDivert driver and DLL
+are embedded and extracted at runtime. Users may replace the WinDivert binaries
+with their own build. See vendor/LICENSE-WinDivert.txt for the full LGPLv3
+license text.
+
+================================================================================
