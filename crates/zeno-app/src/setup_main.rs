@@ -16,13 +16,30 @@ use zeno_win::{
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.2.2";
+const RELEASE_TAG: &str = "v0.2.3";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.2/Zeno.exe";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.3/Zeno.exe";
 const PAYLOAD_DLL_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.2/WinDivert.dll";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.3/WinDivert.dll";
 const PAYLOAD_SYS_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.2/WinDivert64.sys";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.3/WinDivert64.sys";
+
+fn setup_log_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("Zeno").join("setup.log"))
+        .unwrap_or_else(|| PathBuf::from("setup.log"))
+}
+
+fn log_setup(msg: &str) {
+    use std::io::Write;
+    let path = setup_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
 const MIN_REQUIRED_BYTES: u64 = 25 * 1024 * 1024;
 
 // Optional build-time pinned SHA-256, byte size, and embedded payload for Zeno.exe
@@ -93,25 +110,36 @@ fn run_install_worker(
     let expected_sys_sha = PINNED_SYS_SHA256.unwrap_or("");
 
     if let Some(ref zip_path) = params.offline_zip {
+        log_setup(&format!("Extracting offline package: {}", zip_path.display()));
         on_progress("Extracting offline package…", &zip_path.to_string_lossy(), 35);
         extract_offline_payload(zip_path, &staging).map_err(|e| (3, e.to_string()))?;
     } else if !EMBEDDED_ZENO_EXE.is_empty() {
+        log_setup("Extracting embedded Zeno.exe payload");
         on_progress("Extracting Zeno…", "Self-contained verified payload", 35);
         std::fs::write(&staged_exe, EMBEDDED_ZENO_EXE).map_err(|e| (4, e.to_string()))?;
-        // Required driver files: download from release manifest if not already in staging
+
+        // Required driver files: download from release manifest
         on_progress("Downloading WinDivert.dll…", PAYLOAD_DLL_URL, 50);
-        if let Err(e) = download_file_winhttp(PAYLOAD_DLL_URL, &staged_dll, 0, &cancel, |_, _, _| {}) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err((3, format!("Required driver WinDivert.dll failed: {e}")));
+        match download_file_winhttp(PAYLOAD_DLL_URL, &staged_dll, 0, &cancel, |_, _, _| {}) {
+            Ok(code) => log_setup(&format!("GET {PAYLOAD_DLL_URL} -> HTTP {code}")),
+            Err(e) => {
+                log_setup(&format!("GET {PAYLOAD_DLL_URL} -> ERROR: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((3, format!("Required driver WinDivert.dll failed: {e}")));
+            }
         }
         on_progress("Downloading WinDivert64.sys…", PAYLOAD_SYS_URL, 65);
-        if let Err(e) = download_file_winhttp(PAYLOAD_SYS_URL, &staged_sys, 0, &cancel, |_, _, _| {}) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err((3, format!("Required driver WinDivert64.sys failed: {e}")));
+        match download_file_winhttp(PAYLOAD_SYS_URL, &staged_sys, 0, &cancel, |_, _, _| {}) {
+            Ok(code) => log_setup(&format!("GET {PAYLOAD_SYS_URL} -> HTTP {code}")),
+            Err(e) => {
+                log_setup(&format!("GET {PAYLOAD_SYS_URL} -> ERROR: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((3, format!("Required driver WinDivert64.sys failed: {e}")));
+            }
         }
     } else {
         on_progress("Downloading Zeno…", PAYLOAD_EXE_URL, 20);
-        download_file_winhttp(
+        match download_file_winhttp(
             PAYLOAD_EXE_URL,
             &staged_exe,
             expected_sz,
@@ -130,17 +158,31 @@ fn run_install_worker(
                     pct.clamp(20, 60),
                 );
             },
-        )
-        .map_err(|e| (3, e.to_string()))?;
+        ) {
+            Ok(code) => log_setup(&format!("GET {PAYLOAD_EXE_URL} -> HTTP {code}")),
+            Err(e) => {
+                log_setup(&format!("GET {PAYLOAD_EXE_URL} -> ERROR: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((3, e.to_string()));
+            }
+        }
         on_progress("Downloading WinDivert.dll…", PAYLOAD_DLL_URL, 65);
-        if let Err(e) = download_file_winhttp(PAYLOAD_DLL_URL, &staged_dll, 0, &cancel, |_, _, _| {}) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err((3, format!("Required driver WinDivert.dll failed: {e}")));
+        match download_file_winhttp(PAYLOAD_DLL_URL, &staged_dll, 0, &cancel, |_, _, _| {}) {
+            Ok(code) => log_setup(&format!("GET {PAYLOAD_DLL_URL} -> HTTP {code}")),
+            Err(e) => {
+                log_setup(&format!("GET {PAYLOAD_DLL_URL} -> ERROR: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((3, format!("Required driver WinDivert.dll failed: {e}")));
+            }
         }
         on_progress("Downloading WinDivert64.sys…", PAYLOAD_SYS_URL, 70);
-        if let Err(e) = download_file_winhttp(PAYLOAD_SYS_URL, &staged_sys, 0, &cancel, |_, _, _| {}) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err((3, format!("Required driver WinDivert64.sys failed: {e}")));
+        match download_file_winhttp(PAYLOAD_SYS_URL, &staged_sys, 0, &cancel, |_, _, _| {}) {
+            Ok(code) => log_setup(&format!("GET {PAYLOAD_SYS_URL} -> HTTP {code}")),
+            Err(e) => {
+                log_setup(&format!("GET {PAYLOAD_SYS_URL} -> ERROR: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((3, format!("Required driver WinDivert64.sys failed: {e}")));
+            }
         }
     }
 
@@ -456,6 +498,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Err((code, msg)) => {
                                 ui.set_error_text(SharedString::from(msg));
+                                ui.set_log_path_text(SharedString::from(
+                                    setup_log_path().to_string_lossy().as_ref(),
+                                ));
                                 ui.set_can_use_offline(code == 3);
                                 ui.set_step(8);
                             }

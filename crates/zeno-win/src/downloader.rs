@@ -76,7 +76,7 @@ pub fn download_file_winhttp(
     expected_size: u64,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(u64, u64, u64),
-) -> Result<()> {
+) -> Result<u32> {
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle,
         WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -96,7 +96,7 @@ pub fn download_file_winhttp(
         let wide_path: Vec<u16> = format!("/{path}\0").encode_utf16().collect();
         let verb: Vec<u16> = "GET\0".encode_utf16().collect();
 
-        let res: Result<()> = unsafe {
+        let res: Result<u32> = unsafe {
             let session = WinHttpOpen(
                 wide_ua.as_ptr(),
                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -193,7 +193,7 @@ pub fn download_file_winhttp(
                     break;
                 }
                 file.write_all(&buf[..read as usize])?;
-                total_read += read as u64;
+                total_read += read as usize as u64;
                 let elapsed = start.elapsed().as_secs_f64().max(0.05);
                 let speed = (total_read as f64 / elapsed) as u64;
                 on_progress(total_read, expected_size.max(total_read), speed);
@@ -202,11 +202,11 @@ pub fn download_file_winhttp(
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
             WinHttpCloseHandle(session);
-            Ok(())
+            Ok(status_code)
         };
 
-        if res.is_ok() {
-            return Ok(());
+        if let Ok(code) = res {
+            return Ok(code);
         }
         if attempt == 3 || cancel.load(Ordering::Relaxed) {
             return res;
@@ -224,7 +224,7 @@ pub fn download_file_winhttp(
     _expected_size: u64,
     _cancel: &Arc<AtomicBool>,
     _on_progress: impl FnMut(u64, u64, u64),
-) -> Result<()> {
+) -> Result<u32> {
     Err(WinError::Driver("WinHTTP requires Windows".into()))
 }
 
