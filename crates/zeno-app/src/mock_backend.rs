@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use zeno_core::Result;
 use zeno_core::backend::{BackendMetrics, DesyncBackend};
 use zeno_core::strategy::Strategy;
-use zeno_core::Result;
 
 /// UI-only preview backend that never touches the network or driver stack.
 #[allow(dead_code)]

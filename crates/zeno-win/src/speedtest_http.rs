@@ -16,8 +16,8 @@ pub fn run_https_speed_test(
 ) -> Result<SpeedTestResult> {
     use windows_sys::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle,
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest,
     };
 
     let clean_host = validate_hostname(host)?;
@@ -105,8 +105,12 @@ pub fn run_https_speed_test(
                 && !cancel.load(Ordering::Relaxed)
                 && Instant::now() < deadline
             {
-                if WinHttpReadData(req_dl, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut read)
-                    == 0
+                if WinHttpReadData(
+                    req_dl,
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len() as u32,
+                    &mut read,
+                ) == 0
                     || read == 0
                 {
                     break;

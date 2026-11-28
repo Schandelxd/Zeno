@@ -88,7 +88,9 @@ pub fn validate_hostname(input: &str) -> Result<String> {
 
     let labels: Vec<&str> = trimmed.split('.').collect();
     if labels.len() < 2 {
-        return Err(ZenoError::Config("Hostname must include a domain suffix".into()));
+        return Err(ZenoError::Config(
+            "Hostname must include a domain suffix".into(),
+        ));
     }
 
     for label in &labels {
@@ -101,8 +103,13 @@ pub fn validate_hostname(input: &str) -> Result<String> {
                 "Hostname labels must start and end with alphanumeric characters".into(),
             ));
         }
-        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
-            return Err(ZenoError::Config("Hostname contains invalid characters".into()));
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(ZenoError::Config(
+                "Hostname contains invalid characters".into(),
+            ));
         }
     }
 

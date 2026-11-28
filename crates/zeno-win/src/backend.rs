@@ -1,9 +1,7 @@
 use crate::driver::{resolve_vendor_files, stop_windivert_service};
 use crate::error::{Result, WinError};
 use crate::ffi::{WinDivertHandle, WinDivertLib};
-use crate::packet::{
-    build_fragment_packet, corrupt_tcp_checksum, get_tcp_payload, set_ttl,
-};
+use crate::packet::{build_fragment_packet, corrupt_tcp_checksum, get_tcp_payload, set_ttl};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -137,10 +135,8 @@ impl DesyncBackend for WinDivertBackend {
                     match wd.recv(&mut buf) {
                         Ok((len, addr)) => {
                             pkts_arc.fetch_add(1, Ordering::Relaxed);
-                            let current_strat = strat_arc
-                                .read()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
+                            let current_strat =
+                                strat_arc.read().map(|g| g.clone()).unwrap_or_default();
                             match Self::process_packet(&wd, &buf[..len], &addr, &current_strat) {
                                 Ok(true) => {
                                     hellos_arc.fetch_add(1, Ordering::Relaxed);

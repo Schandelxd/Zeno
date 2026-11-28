@@ -60,8 +60,8 @@ pub fn resolve_vendor_files(vendor_dir: &Path) -> Result<VendorPaths> {
 #[cfg(windows)]
 pub fn stop_windivert_service() {
     use windows_sys::Win32::System::Services::{
-        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SERVICE_CONTROL_STOP,
-        SERVICE_STATUS, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_STOP,
+        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+        SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOP,
     };
 
     let service_name: Vec<u16> = "WinDivert\0".encode_utf16().collect();

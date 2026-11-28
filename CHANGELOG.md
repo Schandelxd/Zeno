@@ -1,6 +1,11 @@
 # Changelog
 
-## v0.2.0 (2026-11-28)
+## v0.2.5 (2026-11-28)
+- Embedded WinDivert driver handling directly in `build.rs` and `setup_main.rs` (no download URL dependency for the driver) with LGPLv3 source-offer documentation in `vendor/README.md`.
+- Added post-install hash verification of all installed files before showing Finished, plus plain user-facing error messages (exact URLs/HTTP codes logged only to `%LOCALAPPDATA%\Zeno\setup.log`).
+- Added `Zeno-Setup-Offline.exe` build alongside online `Zeno-Setup.exe`, and updated `scripts/verify-release.ps1` to verify `HTTP 200` + SHA-256.
+
+## v0.2.4 (2026-11-28)
 - Added dedicated 8-page Windows Setup Wizard (`Zeno-Setup.exe`) with Welcome, License & Notices, Install vs Portable, Location + Browse + live drive/space/upgrade validation, Options, Ready, Installing (progress + cancel rollback + offline `Zeno-Payload.zip` fallback), and Finished/Error pages.
 - Added `/S /D=<path> [/PORTABLE] [/NOLAUNCH]` silent setup mode with exit codes.
 - Added WinHTTP HTTPS downloader (`zeno-win/src/downloader.rs`) anchored to `github.com` / `objects.githubusercontent.com` with `%ProgramData%\Zeno\setup-tmp` admin-only staging and double SHA-256 verification.

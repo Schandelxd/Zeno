@@ -10,19 +10,15 @@ use zeno_win::downloader::{
 };
 use zeno_win::setup::{WindowsSetupOps, install_atomic};
 use zeno_win::{
-    InstallRequest, browse_for_folder, free_disk_space_bytes, is_safe_install_path,
-    is_user_admin, is_windows_dark_theme, relaunch_elevated,
+    InstallRequest, browse_for_folder, free_disk_space_bytes, is_safe_install_path, is_user_admin,
+    is_windows_dark_theme, relaunch_elevated,
 };
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.2.4";
+const RELEASE_TAG: &str = "v0.2.5";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.4/Zeno.exe";
-const PAYLOAD_DLL_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.4/WinDivert.dll";
-const PAYLOAD_SYS_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.4/WinDivert64.sys";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.5/Zeno.exe";
 
 fn setup_log_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -36,18 +32,39 @@ fn log_setup(msg: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         let _ = writeln!(f, "{msg}");
     }
 }
 const MIN_REQUIRED_BYTES: u64 = 25 * 1024 * 1024;
 
-// Optional build-time pinned SHA-256, byte size, and embedded payload for Zeno.exe
+// Build-time manifest hashes and embedded payloads
 const PINNED_EXE_SHA256: Option<&str> = option_env!("ZENO_PAYLOAD_SHA256");
 const PINNED_EXE_SIZE: Option<&str> = option_env!("ZENO_PAYLOAD_SIZE");
 const PINNED_DLL_SHA256: Option<&str> = option_env!("ZENO_WINDIVERT_DLL_SHA256");
 const PINNED_SYS_SHA256: Option<&str> = option_env!("ZENO_WINDIVERT_SYS_SHA256");
 const EMBEDDED_ZENO_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_zeno.bin"));
+const EMBEDDED_WINDIVERT_DLL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_windivert_dll.bin"));
+const EMBEDDED_WINDIVERT_SYS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_windivert_sys.bin"));
+
+fn friendly_download_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("checksum") {
+        "The file didn't match the expected checksum, nothing was installed".into()
+    } else if lower.contains("407") || lower.contains("blocked") || lower.contains("403") {
+        "The download was blocked by your network or proxy".into()
+    } else if lower.contains("space") || lower.contains("disk") {
+        "Not enough disk space".into()
+    } else {
+        "Couldn't reach the download server".into()
+    }
+}
 
 fn pinned_size() -> u64 {
     PINNED_EXE_SIZE
@@ -111,80 +128,65 @@ fn run_install_worker(
     let expected_sys_sha = PINNED_SYS_SHA256.unwrap_or("");
 
     if let Some(ref zip_path) = params.offline_zip {
-        log_setup(&format!("Extracting offline package: {}", zip_path.display()));
-        on_progress("Extracting offline package…", &zip_path.to_string_lossy(), 35);
-        extract_offline_payload(zip_path, &staging).map_err(|e| (3, e.to_string()))?;
-    } else if !EMBEDDED_ZENO_EXE.is_empty() {
-        log_setup("Extracting embedded Zeno.exe payload");
-        on_progress("Extracting Zeno…", "Self-contained verified payload", 35);
-        std::fs::write(&staged_exe, EMBEDDED_ZENO_EXE).map_err(|e| (4, e.to_string()))?;
-
-        // Required driver files: download from release manifest
-        on_progress("Downloading WinDivert.dll…", PAYLOAD_DLL_URL, 50);
-        match download_file_winhttp(PAYLOAD_DLL_URL, &staged_dll, 0, &cancel, |_, _, _| {}) {
-            Ok(code) => log_setup(&format!("GET {PAYLOAD_DLL_URL} -> HTTP {code}")),
-            Err(e) => {
-                log_setup(&format!("GET {PAYLOAD_DLL_URL} -> ERROR: {e}"));
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err((3, format!("Required driver WinDivert.dll failed: {e}")));
-            }
-        }
-        on_progress("Downloading WinDivert64.sys…", PAYLOAD_SYS_URL, 65);
-        match download_file_winhttp(PAYLOAD_SYS_URL, &staged_sys, 0, &cancel, |_, _, _| {}) {
-            Ok(code) => log_setup(&format!("GET {PAYLOAD_SYS_URL} -> HTTP {code}")),
-            Err(e) => {
-                log_setup(&format!("GET {PAYLOAD_SYS_URL} -> ERROR: {e}"));
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err((3, format!("Required driver WinDivert64.sys failed: {e}")));
-            }
-        }
+        log_setup(&format!(
+            "Extracting offline package: {}",
+            zip_path.display()
+        ));
+        on_progress(
+            "Extracting offline package…",
+            &zip_path.to_string_lossy(),
+            35,
+        );
+        extract_offline_payload(zip_path, &staging)
+            .map_err(|e| (3, friendly_download_error(&e.to_string())))?;
     } else {
-        on_progress("Downloading Zeno…", PAYLOAD_EXE_URL, 20);
-        match download_file_winhttp(
-            PAYLOAD_EXE_URL,
-            &staged_exe,
-            expected_sz,
-            &cancel,
-            |done, total, speed| {
-                let mb_done = done as f64 / (1024.0 * 1024.0);
-                let mb_tot = total as f64 / (1024.0 * 1024.0);
-                let kb_s = speed / 1024;
-                let pct = (done * 40)
-                    .checked_div(total)
-                    .map(|p| 20 + p as i32)
-                    .unwrap_or(40);
-                on_progress(
-                    "Downloading Zeno…",
-                    &format!("{mb_done:.1} / {mb_tot:.1} MB ({kb_s} KB/s)"),
-                    pct.clamp(20, 60),
-                );
-            },
-        ) {
-            Ok(code) => log_setup(&format!("GET {PAYLOAD_EXE_URL} -> HTTP {code}")),
-            Err(e) => {
-                log_setup(&format!("GET {PAYLOAD_EXE_URL} -> ERROR: {e}"));
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err((3, e.to_string()));
+        if !EMBEDDED_ZENO_EXE.is_empty() {
+            log_setup("Using embedded Zeno.exe payload");
+            on_progress("Extracting Zeno…", "Self-contained verified payload", 35);
+            std::fs::write(&staged_exe, EMBEDDED_ZENO_EXE).map_err(|e| (4, e.to_string()))?;
+        } else {
+            on_progress("Downloading Zeno…", "", 20);
+            match download_file_winhttp(
+                PAYLOAD_EXE_URL,
+                &staged_exe,
+                expected_sz,
+                &cancel,
+                |done, total, speed| {
+                    let mb_done = done as f64 / (1024.0 * 1024.0);
+                    let mb_tot = total as f64 / (1024.0 * 1024.0);
+                    let kb_s = speed / 1024;
+                    let pct = (done * 45)
+                        .checked_div(total)
+                        .map(|p| 20 + p as i32)
+                        .unwrap_or(40);
+                    on_progress(
+                        "Downloading Zeno…",
+                        &format!("{mb_done:.1} / {mb_tot:.1} MB ({kb_s} KB/s)"),
+                        pct.clamp(20, 65),
+                    );
+                },
+            ) {
+                Ok(code) => log_setup(&format!("GET {PAYLOAD_EXE_URL} -> HTTP {code}")),
+                Err(e) => {
+                    log_setup(&format!("GET {PAYLOAD_EXE_URL} -> ERROR: {e}"));
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err((3, friendly_download_error(&e.to_string())));
+                }
             }
         }
-        on_progress("Downloading WinDivert.dll…", PAYLOAD_DLL_URL, 65);
-        match download_file_winhttp(PAYLOAD_DLL_URL, &staged_dll, 0, &cancel, |_, _, _| {}) {
-            Ok(code) => log_setup(&format!("GET {PAYLOAD_DLL_URL} -> HTTP {code}")),
-            Err(e) => {
-                log_setup(&format!("GET {PAYLOAD_DLL_URL} -> ERROR: {e}"));
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err((3, format!("Required driver WinDivert.dll failed: {e}")));
-            }
+
+        // Driver binaries are embedded directly in Setup and never depend on a download URL
+        if EMBEDDED_WINDIVERT_DLL.is_empty() || EMBEDDED_WINDIVERT_SYS.is_empty() {
+            log_setup("ERROR: Embedded WinDivert driver binaries are missing from this build");
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err((
+                3,
+                "Driver files are not embedded in this build. Use Zeno-Setup-Offline.exe or place Zeno-Payload.zip next to Setup.".into(),
+            ));
         }
-        on_progress("Downloading WinDivert64.sys…", PAYLOAD_SYS_URL, 70);
-        match download_file_winhttp(PAYLOAD_SYS_URL, &staged_sys, 0, &cancel, |_, _, _| {}) {
-            Ok(code) => log_setup(&format!("GET {PAYLOAD_SYS_URL} -> HTTP {code}")),
-            Err(e) => {
-                log_setup(&format!("GET {PAYLOAD_SYS_URL} -> ERROR: {e}"));
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err((3, format!("Required driver WinDivert64.sys failed: {e}")));
-            }
-        }
+        on_progress("Extracting WinDivert driver…", "", 70);
+        std::fs::write(&staged_dll, EMBEDDED_WINDIVERT_DLL).map_err(|e| (4, e.to_string()))?;
+        std::fs::write(&staged_sys, EMBEDDED_WINDIVERT_SYS).map_err(|e| (4, e.to_string()))?;
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -199,7 +201,11 @@ fn run_install_worker(
     }
     if !staged_dll.exists() || !staged_sys.exists() {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err((3, "Required WinDivert driver files are missing from payload; nothing was installed.".into()));
+        return Err((
+            3,
+            "Required WinDivert driver files are missing from payload; nothing was installed."
+                .into(),
+        ));
     }
     if let Err(e) = verify_manifest_file(&staged_dll, 0, expected_dll_sha) {
         let _ = std::fs::remove_dir_all(&staging);
@@ -233,7 +239,10 @@ fn run_install_worker(
         })() {
             let _ = zeno_win::uninstall_atomic(&mut ops, &params.target_dir);
             let _ = std::fs::remove_dir_all(&staging);
-            return Err((4, format!("Failed to install driver files (rolled back): {e}")));
+            return Err((
+                4,
+                format!("Failed to install driver files (rolled back): {e}"),
+            ));
         }
 
         // Persist user's initial config in %LOCALAPPDATA%\Zeno\config.toml
@@ -253,17 +262,27 @@ fn run_install_worker(
         exe
     } else {
         on_progress("Extracting Portable Zeno…", "", 85);
-        std::fs::create_dir_all(params.target_dir.join("vendor")).map_err(|e| (4, e.to_string()))?;
+        std::fs::create_dir_all(params.target_dir.join("vendor"))
+            .map_err(|e| (4, e.to_string()))?;
         let dest_exe = params.target_dir.join("Zeno.exe");
         if let Err(e) = (|| -> std::io::Result<()> {
             std::fs::copy(&staged_exe, &dest_exe)?;
-            std::fs::copy(&staged_dll, params.target_dir.join("vendor").join("WinDivert.dll"))?;
-            std::fs::copy(&staged_sys, params.target_dir.join("vendor").join("WinDivert64.sys"))?;
+            std::fs::copy(
+                &staged_dll,
+                params.target_dir.join("vendor").join("WinDivert.dll"),
+            )?;
+            std::fs::copy(
+                &staged_sys,
+                params.target_dir.join("vendor").join("WinDivert64.sys"),
+            )?;
             Ok(())
         })() {
             let _ = std::fs::remove_dir_all(&params.target_dir);
             let _ = std::fs::remove_dir_all(&staging);
-            return Err((4, format!("Failed to extract portable files (rolled back): {e}")));
+            return Err((
+                4,
+                format!("Failed to extract portable files (rolled back): {e}"),
+            ));
         }
         let cfg = ZenoConfig {
             install_mode: InstallMode::Portable,
@@ -274,6 +293,27 @@ fn run_install_worker(
         let _ = cfg.save(&params.target_dir.join("Zeno-data").join("config.toml"));
         dest_exe
     };
+
+    // Post-install verification: confirm every installed file exists and matches its hash before Finished
+    on_progress("Verifying installed files…", "", 95);
+    let installed_dll = params.target_dir.join("vendor").join("WinDivert.dll");
+    let installed_sys = params.target_dir.join("vendor").join("WinDivert64.sys");
+    if verify_manifest_file(&installed_exe, expected_sz, expected_sha).is_err()
+        || verify_manifest_file(&installed_dll, 0, expected_dll_sha).is_err()
+        || verify_manifest_file(&installed_sys, 0, expected_sys_sha).is_err()
+    {
+        if params.pick_install {
+            let mut ops = WindowsSetupOps;
+            let _ = zeno_win::uninstall_atomic(&mut ops, &params.target_dir);
+        } else {
+            let _ = std::fs::remove_dir_all(&params.target_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err((
+            3,
+            "The file didn't match the expected checksum, nothing was installed".into(),
+        ));
+    }
 
     let _ = std::fs::remove_dir_all(&staging);
     on_progress("Finished", "", 100);
@@ -590,7 +630,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // If relaunched elevated with --run-install, jump straight to Installing and run worker
     if let Some(resume) = parse_elevated_resume() {
         app.set_pick_install(true);
-        app.set_target_path(SharedString::from(resume.target_dir.to_string_lossy().as_ref()));
+        app.set_target_path(SharedString::from(
+            resume.target_dir.to_string_lossy().as_ref(),
+        ));
         app.set_opt_desktop_shortcut(resume.desktop_shortcut);
         app.set_opt_start_menu(resume.start_menu);
         app.set_opt_autostart(resume.autostart);

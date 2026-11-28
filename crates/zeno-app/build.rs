@@ -4,27 +4,42 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icons/zeno.ico");
     println!("cargo:rerun-if-changed=assets/icons/app.rc");
     println!("cargo:rerun-if-env-changed=ZENO_EMBED_EXE");
+    println!("cargo:rerun-if-changed=../../vendor/WinDivert.dll");
+    println!("cargo:rerun-if-changed=../../vendor/WinDivert64.sys");
 
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
-    let embedded_dst = std::path::Path::new(&out_dir).join("embedded_zeno.bin");
+    let out_path = std::path::Path::new(&out_dir);
+
+    let embedded_dst = out_path.join("embedded_zeno.bin");
     if let Ok(src) = std::env::var("ZENO_EMBED_EXE") {
         std::fs::copy(&src, &embedded_dst).expect("Failed to copy ZENO_EMBED_EXE");
     } else if !embedded_dst.exists() {
         std::fs::write(&embedded_dst, b"").expect("Failed to write empty embedded_zeno.bin");
     }
 
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let vendor_dir = std::path::Path::new(&manifest_dir)
+        .join("..")
+        .join("..")
+        .join("vendor");
+    for (src_name, dst_name) in [
+        ("WinDivert.dll", "embedded_windivert_dll.bin"),
+        ("WinDivert64.sys", "embedded_windivert_sys.bin"),
+    ] {
+        let src = vendor_dir.join(src_name);
+        let dst = out_path.join(dst_name);
+        if src.exists() {
+            std::fs::copy(&src, &dst).expect("Failed to copy vendor binary");
+        } else if !dst.exists() {
+            std::fs::write(&dst, b"").expect("Failed to write empty vendor placeholder");
+        }
+    }
+
     #[cfg(all(windows, target_env = "gnu"))]
     {
-        let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
         let obj = format!("{out_dir}/zeno_icon.o");
         let status = std::process::Command::new("windres")
-            .args([
-                "assets/icons/app.rc",
-                "-O",
-                "coff",
-                "-o",
-                &obj,
-            ])
+            .args(["assets/icons/app.rc", "-O", "coff", "-o", &obj])
             .status();
         if let Ok(s) = status
             && s.success()

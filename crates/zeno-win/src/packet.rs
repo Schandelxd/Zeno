@@ -25,7 +25,9 @@ pub fn parse_ipv4(packet: &[u8]) -> Result<IpV4Info> {
     }
     let version = packet[0] >> 4;
     if version != 4 {
-        return Err(WinError::Packet(format!("Unsupported IP version: {version}")));
+        return Err(WinError::Packet(format!(
+            "Unsupported IP version: {version}"
+        )));
     }
     let ihl = ((packet[0] & 0x0F) as usize) * 4;
     if ihl < 20 || ihl > packet.len() {
@@ -70,7 +72,9 @@ pub fn get_tcp_payload(packet: &[u8]) -> Result<(IpV4Info, TcpInfo, &[u8])> {
     let tcp = parse_tcp(packet, ip.header_len)?;
     let payload_start = ip.header_len + tcp.header_len;
     if payload_start > ip.total_len {
-        return Err(WinError::Packet("Payload start exceeds IP total length".into()));
+        return Err(WinError::Packet(
+            "Payload start exceeds IP total length".into(),
+        ));
     }
     Ok((ip, tcp, &packet[payload_start..ip.total_len]))
 }
@@ -88,7 +92,9 @@ pub fn set_ttl(packet: &mut [u8], ttl: u8) -> Result<()> {
 pub fn corrupt_tcp_checksum(packet: &mut [u8], ip_header_len: usize) -> Result<()> {
     let chk_offset = ip_header_len + 16;
     if packet.len() < chk_offset + 2 {
-        return Err(WinError::Packet("Packet too short to corrupt TCP checksum".into()));
+        return Err(WinError::Packet(
+            "Packet too short to corrupt TCP checksum".into(),
+        ));
     }
     packet[chk_offset] ^= 0xFF;
     packet[chk_offset + 1] ^= 0xFF;
@@ -105,11 +111,15 @@ pub fn build_fragment_packet(
 ) -> Result<Vec<u8>> {
     let hdr_len = ip.header_len + tcp.header_len;
     if original.len() < hdr_len {
-        return Err(WinError::Packet("Original packet shorter than headers".into()));
+        return Err(WinError::Packet(
+            "Original packet shorter than headers".into(),
+        ));
     }
     let new_total_len = hdr_len + fragment_payload.len();
     if new_total_len > u16::MAX as usize {
-        return Err(WinError::Packet("Fragment packet exceeds max IPv4 length".into()));
+        return Err(WinError::Packet(
+            "Fragment packet exceeds max IPv4 length".into(),
+        ));
     }
 
     let mut out = Vec::with_capacity(new_total_len);

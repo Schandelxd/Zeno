@@ -10,7 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Allowed HTTPS hosts for online setup downloads.
-const ALLOWED_HOSTS: &[&str] = &["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+const ALLOWED_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
 
 /// Embedded manifest entry for a single setup payload file.
 #[derive(Debug, Clone)]
@@ -78,10 +82,10 @@ pub fn download_file_winhttp(
     mut on_progress: impl FnMut(u64, u64, u64),
 ) -> Result<u32> {
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle,
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest,
     };
 
     let (host, path) = validate_download_url(url)?;
@@ -110,7 +114,9 @@ pub fn download_file_winhttp(
             let conn = WinHttpConnect(session, wide_host.as_ptr(), 443, 0);
             if conn.is_null() {
                 WinHttpCloseHandle(session);
-                return Err(WinError::Driver("Could not connect to download host".into()));
+                return Err(WinError::Driver(
+                    "Could not connect to download host".into(),
+                ));
             }
             let req = WinHttpOpenRequest(
                 conn,
@@ -157,7 +163,9 @@ pub fn download_file_winhttp(
                 WinHttpCloseHandle(req);
                 WinHttpCloseHandle(conn);
                 WinHttpCloseHandle(session);
-                return Err(WinError::Driver("Proxy authentication required (HTTP 407)".into()));
+                return Err(WinError::Driver(
+                    "Proxy authentication required (HTTP 407)".into(),
+                ));
             }
             if status_code >= 400 {
                 WinHttpCloseHandle(req);
@@ -232,7 +240,9 @@ pub fn download_file_winhttp(
 /// Deletes `path` immediately on mismatch.
 pub fn verify_manifest_file(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<()> {
     let meta = fs::metadata(path).map_err(|_| {
-        WinError::Driver("The download didn't match the expected checksum, nothing was installed.".into())
+        WinError::Driver(
+            "The download didn't match the expected checksum, nothing was installed.".into(),
+        )
     })?;
     if expected_size > 0 && meta.len() != expected_size {
         let _ = fs::remove_file(path);
@@ -266,7 +276,9 @@ pub fn extract_offline_payload(zip_path: &Path, staging_dir: &Path) -> Result<()
         .args(["-NoProfile", "-Command", &script])
         .status()?;
     if !status.success() {
-        return Err(WinError::Driver("Failed to extract offline payload archive".into()));
+        return Err(WinError::Driver(
+            "Failed to extract offline payload archive".into(),
+        ));
     }
     Ok(())
 }
@@ -279,7 +291,12 @@ mod tests {
     fn refuses_http_and_untrusted_hosts() {
         assert!(validate_download_url("http://github.com/a/b").is_err());
         assert!(validate_download_url("https://evil.example.com/a/b").is_err());
-        assert!(validate_download_url("https://github.com/Schandelxd/Zeno/releases/download/v0.1.2/Zeno.exe").is_ok());
+        assert!(
+            validate_download_url(
+                "https://github.com/Schandelxd/Zeno/releases/download/v0.1.2/Zeno.exe"
+            )
+            .is_ok()
+        );
         assert!(validate_download_url("https://objects.githubusercontent.com/some/asset").is_ok());
     }
 }

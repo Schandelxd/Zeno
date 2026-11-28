@@ -357,15 +357,24 @@ export component SetupApp inherits Window {
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
-                if root.can-use-offline: Rectangle {
-                    height: 34px;
-                    width: 210px;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Theme.hairline;
-                    background: off-ta.has-hover ? Theme.hover : Theme.surface;
-                    Text { text: "Use an offline package…"; font-size: 13px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
-                    off-ta := TouchArea { clicked => { root.offline-package-clicked(); } mouse-cursor: pointer; }
+                if root.can-use-offline: VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Offline installer: github.com/Schandelxd/Zeno/releases/latest (Zeno-Setup-Offline.exe)";
+                        font-size: 11px;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                    Rectangle {
+                        height: 34px;
+                        width: 210px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        background: off-ta.has-hover ? Theme.hover : Theme.surface;
+                        Text { text: "Use the offline installer…"; font-size: 13px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
+                        off-ta := TouchArea { clicked => { root.offline-package-clicked(); } mouse-cursor: pointer; }
+                    }
                 }
             }
         }

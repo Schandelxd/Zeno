@@ -91,12 +91,8 @@ pub struct WINDIVERT_DATA_NETWORK {
 // Function-pointer types (resolved at runtime via GetProcAddress)
 // ---------------------------------------------------------------------------
 
-pub type WinDivertOpenFn = unsafe extern "C" fn(
-    filter: *const c_char,
-    layer: u32,
-    priority: i16,
-    flags: u64,
-) -> HANDLE;
+pub type WinDivertOpenFn =
+    unsafe extern "C" fn(filter: *const c_char, layer: u32, priority: i16, flags: u64) -> HANDLE;
 
 pub type WinDivertCloseFn = unsafe extern "C" fn(handle: HANDLE) -> i32;
 
@@ -163,8 +159,11 @@ impl WinDivertLib {
             LoadLibraryExW, SetDefaultDllDirectories,
         };
 
-        let wide_path: Vec<u16> =
-            path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
 
         // SAFETY: Restricts default DLL search to System32 (never CWD or PATH),
         // then loads the SHA-256-verified WinDivert DLL by full path.
@@ -200,17 +199,11 @@ impl WinDivertLib {
                         // SAFETY: The function-pointer type matches the documented
                         // WinDivert C ABI for the named export.
                         unsafe {
-                            std::mem::transmute::<
-                                unsafe extern "system" fn() -> isize,
-                                $ty,
-                            >(f)
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f)
                         }
                     }
                     None => {
-                        return Err(WinError::WinDivert(format!(
-                            "Missing function: {}",
-                            $name,
-                        )));
+                        return Err(WinError::WinDivert(format!("Missing function: {}", $name,)));
                     }
                 }
             }};
@@ -222,7 +215,11 @@ impl WinDivertLib {
             close: load_fn!(lib, "WinDivertClose", WinDivertCloseFn),
             recv: load_fn!(lib, "WinDivertRecv", WinDivertRecvFn),
             send: load_fn!(lib, "WinDivertSend", WinDivertSendFn),
-            calc_checksums: load_fn!(lib, "WinDivertHelperCalcChecksums", WinDivertHelperCalcChecksumsFn),
+            calc_checksums: load_fn!(
+                lib,
+                "WinDivertHelperCalcChecksums",
+                WinDivertHelperCalcChecksumsFn
+            ),
         })
     }
 }
@@ -330,11 +327,7 @@ impl<'a> WinDivertHandle<'a> {
     }
 
     /// Recalculate IP/TCP/UDP checksums in `packet`.
-    pub fn calc_checksums(
-        &self,
-        packet: &mut [u8],
-        addr: &WINDIVERT_ADDRESS,
-    ) -> Result<()> {
+    pub fn calc_checksums(&self, packet: &mut [u8], addr: &WINDIVERT_ADDRESS) -> Result<()> {
         // SAFETY: `packet` is a valid, mutable buffer and `addr` is a valid
         // pointer.  Flags = 0 means recalculate all checksums.
         let ok = unsafe {

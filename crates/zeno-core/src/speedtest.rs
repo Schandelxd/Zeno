@@ -20,7 +20,10 @@ pub struct SpeedTestResult {
 pub enum SpeedTestState {
     #[default]
     Idle,
-    Running { phase: String, progress_pct: u8 },
+    Running {
+        phase: String,
+        progress_pct: u8,
+    },
     Done(SpeedTestResult),
     Failed(String),
 }

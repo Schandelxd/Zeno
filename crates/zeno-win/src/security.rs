@@ -8,14 +8,18 @@ use std::path::Path;
 pub fn is_safe_install_path(path: &Path) -> Result<()> {
     let raw = path.to_string_lossy();
     if raw.starts_with(r"\\") || raw.starts_with("//") {
-        return Err(WinError::Driver("UNC network paths are not allowed for installation".into()));
+        return Err(WinError::Driver(
+            "UNC network paths are not allowed for installation".into(),
+        ));
     }
     if !path.is_absolute() {
         return Err(WinError::Driver("Install path must be absolute".into()));
     }
     let lower = raw.to_ascii_lowercase();
     if lower == r"c:\windows" || lower.starts_with(r"c:\windows\") {
-        return Err(WinError::Driver("Cannot install into a Windows system folder".into()));
+        return Err(WinError::Driver(
+            "Cannot install into a Windows system folder".into(),
+        ));
     }
 
     #[cfg(windows)]
@@ -106,7 +110,11 @@ pub fn relaunch_elevated(args: &str) -> Result<bool> {
 
     let exe = std::env::current_exe()?;
     let wide_verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let wide_exe: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let wide_exe: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let wide_args: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
 
     // SAFETY: All strings are valid null-terminated UTF-16 buffers.
@@ -122,11 +130,7 @@ pub fn relaunch_elevated(args: &str) -> Result<bool> {
     } as isize;
 
     // ShellExecuteW returns > 32 on success; 5/1223 indicate access denied / UAC cancelled.
-    if res > 32 {
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    if res > 32 { Ok(true) } else { Ok(false) }
 }
 
 #[cfg(not(windows))]

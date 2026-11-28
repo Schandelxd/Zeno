@@ -87,8 +87,8 @@ fn run_tray_loop(tx: Sender<TrayEvent>, hwnd_tx: std::sync::mpsc::Sender<usize>)
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_STRING,
-        MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+        DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_STRING, MSG,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
         WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
@@ -132,7 +132,14 @@ fn run_tray_loop(tx: Sender<TrayEvent>, hwnd_tx: std::sync::mpsc::Sender<usize>)
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_CALLBACK;
             nid.hIcon = hicon;
-            fill_tip(&mut nid, if active { "Zeno — Bypass is on" } else { "Zeno — Off" });
+            fill_tip(
+                &mut nid,
+                if active {
+                    "Zeno — Bypass is on"
+                } else {
+                    "Zeno — Off"
+                },
+            );
             Shell_NotifyIconW(msg, &nid);
         }
     }
@@ -173,9 +180,10 @@ fn run_tray_loop(tx: Sender<TrayEvent>, hwnd_tx: std::sync::mpsc::Sender<usize>)
                         let menu = CreatePopupMenu();
                         if !menu.is_null() {
                             let active = TRAY_ACTIVE.with(|c| c.get());
-                            let toggle_lbl: Vec<u16> = (if active { "Turn off\0" } else { "Turn on\0" })
-                                .encode_utf16()
-                                .collect();
+                            let toggle_lbl: Vec<u16> =
+                                (if active { "Turn off\0" } else { "Turn on\0" })
+                                    .encode_utf16()
+                                    .collect();
                             let open_lbl: Vec<u16> = "Open Zeno\0".encode_utf16().collect();
                             let quit_lbl: Vec<u16> = "Quit\0".encode_utf16().collect();
                             AppendMenuW(menu, MF_STRING, IDM_TOGGLE, toggle_lbl.as_ptr());

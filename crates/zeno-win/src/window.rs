@@ -142,7 +142,11 @@ pub fn browse_for_folder(initial: &str) -> Option<PathBuf> {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
 }
 
 #[cfg(not(windows))]

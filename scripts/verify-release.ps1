@@ -1,18 +1,25 @@
 param(
     [Parameter(Mandatory=$true)][string]$Tag,
-    [string]$Repo = "Schandelxd/Zeno"
+    [string]$Repo = "Schandelxd/Zeno",
+    [string]$ExpectedSha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
-$files = @("Zeno.exe", "WinDivert.dll", "WinDivert64.sys")
+$url = "https://github.com/$Repo/releases/download/$Tag/Zeno.exe"
+Write-Host "Checking $url ..."
 
-foreach ($f in $files) {
-    $url = "https://github.com/$Repo/releases/download/$Tag/$f"
-    Write-Host "Checking $url ..."
-    $resp = Invoke-WebRequest -Uri $url -Method Head -MaximumRedirection 5 -UseBasicParsing
-    if ($resp.StatusCode -ne 200) {
-        throw "Manifest URL failed: $url returned HTTP $($resp.StatusCode)"
-    }
-    Write-Host "  OK: HTTP $($resp.StatusCode) ($($resp.Headers['Content-Length']) bytes)"
+$tmp = Join-Path $env:TEMP "zeno-verify-check.exe"
+$resp = Invoke-WebRequest -Uri $url -OutFile $tmp -PassThru -MaximumRedirection 5 -UseBasicParsing
+if ($resp.StatusCode -ne 200) {
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    throw "Manifest URL failed: $url returned HTTP $($resp.StatusCode)"
 }
-Write-Host "All manifest URLs returned HTTP 200."
+
+$actualHash = (Get-FileHash $tmp -Algorithm SHA256).Hash
+Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+
+if ($ExpectedSha256 -ne "" -and ($actualHash -ne $ExpectedSha256)) {
+    throw "SHA-256 mismatch for ${url}: expected $ExpectedSha256, got $actualHash"
+}
+
+Write-Host "  OK: HTTP 200, SHA-256=$actualHash"

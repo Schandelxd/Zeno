@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeno_core::backend::DesyncBackend;
 use zeno_core::config::{InstallMode, Theme as CfgTheme, ZenoConfig, validate_hostname};
-use zeno_core::health::{build_probe_client_hello, HealthCheckResult, HealthStatus};
+use zeno_core::health::{HealthCheckResult, HealthStatus, build_probe_client_hello};
 use zeno_core::logs::LogBuffer;
 use zeno_core::speedtest::{SpeedTestResult, format_mbps};
 use zeno_core::state::{AppState, StateManager};
@@ -392,29 +392,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app_weak = app.as_weak();
         let be = Rc::clone(&backend);
         let th = Rc::clone(&tray_handle);
-        tray_timer.start(slint::TimerMode::Repeated, Duration::from_millis(120), move || {
-            while let Ok(ev) = tray_rx.try_recv() {
-                match ev {
-                    TrayEvent::OpenWindow => {
-                        if let Some(a) = app_weak.upgrade() {
-                            let _ = a.show();
-                            a.window().set_minimized(false);
+        tray_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(120),
+            move || {
+                while let Ok(ev) = tray_rx.try_recv() {
+                    match ev {
+                        TrayEvent::OpenWindow => {
+                            if let Some(a) = app_weak.upgrade() {
+                                let _ = a.show();
+                                a.window().set_minimized(false);
+                            }
                         }
-                    }
-                    TrayEvent::ToggleBypass => {
-                        if let Some(a) = app_weak.upgrade() {
-                            a.invoke_toggle_bypass();
-                            th.set_active(be.borrow().is_running());
+                        TrayEvent::ToggleBypass => {
+                            if let Some(a) = app_weak.upgrade() {
+                                a.invoke_toggle_bypass();
+                                th.set_active(be.borrow().is_running());
+                            }
                         }
-                    }
-                    TrayEvent::Quit => {
-                        let _ = be.borrow_mut().stop();
-                        let _ = slint::quit_event_loop();
+                        TrayEvent::Quit => {
+                            let _ = be.borrow_mut().stop();
+                            let _ = slint::quit_event_loop();
+                        }
                     }
                 }
-            }
-            th.set_active(be.borrow().is_running());
-        });
+                th.set_active(be.borrow().is_running());
+            },
+        );
     }
 
     // Appearance
@@ -434,7 +438,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let be = Rc::clone(&backend);
         let logs = Rc::clone(&logs_rc);
         app.on_toggle_bypass(move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             let mut mgr_b = mgr.borrow_mut();
             let mut be_b = be.borrow_mut();
             let mut logs_b = logs.borrow_mut();
@@ -503,7 +509,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let logs = Rc::clone(&logs_rc);
 
         app.on_run_speed_test(move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             if running_flag.load(Ordering::SeqCst) {
                 cancel_flag.store(true, Ordering::SeqCst);
                 running_flag.store(false, Ordering::SeqCst);
@@ -593,7 +601,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cfg_rc = Rc::clone(&config_rc);
         let logs = Rc::clone(&logs_rc);
         app.on_add_site(move |site| {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             match validate_hostname(&site) {
                 Ok(valid) => {
                     app.set_site_error(SharedString::from(""));
@@ -629,13 +639,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cfg_rc = Rc::clone(&config_rc);
         let logs = Rc::clone(&logs_rc);
         app.on_remove_site(move |idx| {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             let mut cfg_b = cfg_rc.borrow_mut();
             let idx = idx as usize;
             if idx < cfg_b.sites.len() {
                 let removed = cfg_b.sites.remove(idx);
                 let _ = cfg_b.save(&config_path(&cfg_b));
-                logs.borrow_mut().push(format!("Removed test site {removed}"));
+                logs.borrow_mut()
+                    .push(format!("Removed test site {removed}"));
             }
             let mut mgr_b = mgr.borrow_mut();
             mgr_b.health = zeno_core::health::HealthChecker::new(
@@ -651,9 +664,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app_weak = app.as_weak();
         let cfg_rc = Rc::clone(&config_rc);
         app.on_settings_changed(move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             let mut cfg_b = cfg_rc.borrow_mut();
-            cfg_b.autostart = app.get_autostart() && matches!(cfg_b.install_mode, InstallMode::Installed { .. });
+            cfg_b.autostart =
+                app.get_autostart() && matches!(cfg_b.install_mode, InstallMode::Installed { .. });
             cfg_b.auto_enable_on_launch = app.get_auto_enable();
             cfg_b.start_minimized = app.get_start_minimized();
             cfg_b.close_to_tray = app.get_close_to_tray();
@@ -678,7 +694,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
         app.on_strategy_changed(move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             let mut cfg_b = cfg_rc.borrow_mut();
             cfg_b.strategy_auto = app.get_strategy_mode_idx() == 0;
             cfg_b.strategy.max_payload = app.get_max_payload();
@@ -696,7 +714,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let be = Rc::clone(&backend);
         let logs = Rc::clone(&logs_rc);
         app.on_reset_auto(move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             let mut cfg_b = cfg_rc.borrow_mut();
             cfg_b.strategy_auto = true;
             cfg_b.strategy = Strategy::default();
@@ -718,7 +738,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let logs = Rc::clone(&logs_rc);
         let cfg_rc = Rc::clone(&config_rc);
         app.on_export_logs(move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             let export_path = cfg_rc.borrow().data_dir().join("zeno-logs.txt");
             match std::fs::write(&export_path, logs.borrow().format_all()) {
                 Ok(()) => app.set_log_feedback(SharedString::from(format!(
@@ -733,7 +755,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let app_weak = app.as_weak();
         let logs = Rc::clone(&logs_rc);
         app.on_copy_logs(move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             let text = logs.borrow().format_all();
             #[cfg(windows)]
             {
@@ -851,7 +875,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let logs = Rc::clone(&logs_rc);
         let interval = Duration::from_secs(cfg.check_interval_secs.max(10));
         timer.start(slint::TimerMode::Repeated, interval, move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
             if !be.borrow().is_running() {
                 return;
             }

@@ -70,7 +70,8 @@ impl StateManager {
                 None
             }
             HealthStatus::Unreachable => {
-                self.warning = Some("Unreachable: IP block or offline — TTL search cannot fix this".into());
+                self.warning =
+                    Some("Unreachable: IP block or offline — TTL search cannot fix this".into());
                 self.state = AppState::Unreachable;
                 None
             }
@@ -100,7 +101,8 @@ impl StateManager {
                 Some(winning)
             }
             TtlSearchAction::GiveUp(restored) => {
-                self.warning = Some("No working TTL found (1–12); restored previous strategy".into());
+                self.warning =
+                    Some("No working TTL found (1–12); restored previous strategy".into());
                 self.state = AppState::On;
                 self.strategy = restored.clone();
                 Some(restored)

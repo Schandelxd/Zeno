@@ -80,9 +80,37 @@ impl SetupOps for WindowsSetupOps {
             &req.target_dir.to_string_lossy(),
             "/f",
         ])?;
-        run_reg(&["add", key, "/v", "UninstallString", "/d", &uninstall_cmd, "/f"])?;
-        run_reg(&["add", key, "/v", "EstimatedSize", "/t", "REG_DWORD", "/d", "10000", "/f"])?;
-        run_reg(&["add", key, "/v", "NoModify", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+        run_reg(&[
+            "add",
+            key,
+            "/v",
+            "UninstallString",
+            "/d",
+            &uninstall_cmd,
+            "/f",
+        ])?;
+        run_reg(&[
+            "add",
+            key,
+            "/v",
+            "EstimatedSize",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "10000",
+            "/f",
+        ])?;
+        run_reg(&[
+            "add",
+            key,
+            "/v",
+            "NoModify",
+            "/t",
+            "REG_DWORD",
+            "/d",
+            "1",
+            "/f",
+        ])?;
         Ok(())
     }
 
@@ -122,7 +150,9 @@ impl SetupOps for WindowsSetupOps {
             .args(["-NoProfile", "-Command", &ps])
             .status()?;
         if !status.success() {
-            return Err(WinError::Driver("Failed to create Start menu shortcut".into()));
+            return Err(WinError::Driver(
+                "Failed to create Start menu shortcut".into(),
+            ));
         }
         Ok(())
     }
@@ -173,7 +203,9 @@ impl SetupOps for WindowsSetupOps {
             ])
             .status()?;
         if !status.success() {
-            return Err(WinError::Driver("Failed to create Task Scheduler autostart".into()));
+            return Err(WinError::Driver(
+                "Failed to create Task Scheduler autostart".into(),
+            ));
         }
         Ok(())
     }
@@ -472,7 +504,10 @@ mod tests {
         // Delete WinDivert64.sys and confirm friendly error message
         std::fs::remove_file(vendor_dir.join("WinDivert64.sys")).unwrap();
         let err = crate::driver::resolve_vendor_files(&vendor_dir).unwrap_err();
-        assert_eq!(err.to_string(), "Driver error: Zeno’s driver files are missing or damaged");
+        assert_eq!(
+            err.to_string(),
+            "Driver error: Zeno’s driver files are missing or damaged"
+        );
 
         // Repair restores WinDivert64.sys and verification succeeds
         std::fs::write(vendor_dir.join("WinDivert64.sys"), b"sys-bytes").unwrap();

@@ -62,7 +62,9 @@ pub fn is_client_hello(data: &[u8]) -> bool {
 pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello> {
     // --- TLS record header ---
     if data.len() < TLS_RECORD_HEADER_LEN {
-        return Err(ZenoError::TlsParse("data shorter than TLS record header".into()));
+        return Err(ZenoError::TlsParse(
+            "data shorter than TLS record header".into(),
+        ));
     }
     if data[0] != CONTENT_TYPE_HANDSHAKE {
         return Err(ZenoError::TlsParse(format!(
@@ -72,14 +74,18 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello> {
     }
     let record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
     if data.len() < TLS_RECORD_HEADER_LEN + record_len {
-        return Err(ZenoError::TlsParse("TLS record length exceeds available data".into()));
+        return Err(ZenoError::TlsParse(
+            "TLS record length exceeds available data".into(),
+        ));
     }
     // We only care about the first record.
     let record_payload = &data[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + record_len];
 
     // --- Handshake header ---
     if record_payload.len() < HANDSHAKE_HEADER_LEN {
-        return Err(ZenoError::TlsParse("record payload shorter than handshake header".into()));
+        return Err(ZenoError::TlsParse(
+            "record payload shorter than handshake header".into(),
+        ));
     }
     if record_payload[0] != HANDSHAKE_TYPE_CLIENT_HELLO {
         return Err(ZenoError::TlsParse(format!(
@@ -95,7 +101,9 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello> {
     // --- ClientHello body ---
     // client_version (2) + random (32) = 34
     if hs_body.len() < 34 {
-        return Err(ZenoError::TlsParse("ClientHello body too short for version+random".into()));
+        return Err(ZenoError::TlsParse(
+            "ClientHello body too short for version+random".into(),
+        ));
     }
     let mut pos: usize = 34; // skip client_version + random
 
@@ -229,19 +237,25 @@ fn u24_be(b: &[u8]) -> usize {
 fn parse_sni_extension(data: &[u8]) -> Result<(String, usize, usize)> {
     // SNI list length (2 bytes).
     if data.len() < 2 {
-        return Err(ZenoError::TlsParse("SNI extension too short for list length".into()));
+        return Err(ZenoError::TlsParse(
+            "SNI extension too short for list length".into(),
+        ));
     }
     let _list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
     let mut pos: usize = 2;
 
     // We only care about the first entry (host_name, type 0x00).
     if data.len() < pos + 3 {
-        return Err(ZenoError::TlsParse("SNI extension too short for entry header".into()));
+        return Err(ZenoError::TlsParse(
+            "SNI extension too short for entry header".into(),
+        ));
     }
     let sni_type = data[pos];
     pos += 1;
     if sni_type != 0x00 {
-        return Err(ZenoError::TlsParse(format!("unexpected SNI type {sni_type}")));
+        return Err(ZenoError::TlsParse(format!(
+            "unexpected SNI type {sni_type}"
+        )));
     }
     let name_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
     pos += 2;
@@ -301,10 +315,7 @@ fn patch_extension_lengths(out: &mut [u8], len_diff: isize) -> Result<()> {
     // --- Walk individual extensions to find SNI ---
     let ext_end = pos + new_ext_total as usize;
     while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([
-            out[hs_body_start + pos],
-            out[hs_body_start + pos + 1],
-        ]);
+        let ext_type = u16::from_be_bytes([out[hs_body_start + pos], out[hs_body_start + pos + 1]]);
         let ext_data_len_offset = hs_body_start + pos + 2;
         let old_ext_data_len =
             u16::from_be_bytes([out[ext_data_len_offset], out[ext_data_len_offset + 1]]);
@@ -328,8 +339,7 @@ fn patch_extension_lengths(out: &mut [u8], len_diff: isize) -> Result<()> {
             out[sni_list_offset..sni_list_offset + 2].copy_from_slice(&new_list.to_be_bytes());
             // sni_name_len (after sni_type byte)
             let name_len_offset = sni_list_offset + 3;
-            let old_name =
-                u16::from_be_bytes([out[name_len_offset], out[name_len_offset + 1]]);
+            let old_name = u16::from_be_bytes([out[name_len_offset], out[name_len_offset + 1]]);
             let new_name = (old_name as isize + len_diff) as u16;
             out[name_len_offset..name_len_offset + 2].copy_from_slice(&new_name.to_be_bytes());
 
