@@ -291,9 +291,50 @@ pub fn create_desktop_shortcut_file(exe_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Create a Windows Firewall outbound allow rule for `exe_path`.
+pub fn add_firewall_rule(exe_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let prog = format!("program={}", exe_path.display());
+        let _ = std::process::Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=Zeno",
+                "dir=out",
+                "action=allow",
+                &prog,
+                "enable=yes",
+            ])
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = exe_path;
+    Ok(())
+}
+
+/// Remove the Windows Firewall rule created for Zeno.
+pub fn remove_firewall_rule() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["advfirewall", "firewall", "delete", "rule", "name=Zeno"])
+            .status();
+    }
+}
+
 /// Cleanly uninstall Zeno and all system registrations.
 pub fn uninstall_atomic(ops: &mut impl SetupOps, install_dir: &Path) -> Result<()> {
     let _ = ops.stop_driver_service();
+    remove_firewall_rule();
     let _ = ops.remove_autostart_task();
     let _ = ops.remove_shortcut();
     let _ = ops.unregister_uninstall();

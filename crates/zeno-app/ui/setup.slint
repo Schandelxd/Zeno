@@ -77,6 +77,7 @@ export component SetupApp inherits Window {
     in-out property <bool> opt-start-menu: true;
     in-out property <bool> opt-autostart: false;
     in-out property <bool> opt-tray: true;
+    in-out property <bool> opt-firewall: true;
 
     // Progress & Finish
     in-out property <string> progress-step: "Preparing…";
@@ -270,6 +271,13 @@ export component SetupApp inherits Window {
                 CheckBox { text: "Create Start menu shortcut (searchable in Windows Search)"; checked <=> root.opt-start-menu; }
                 CheckBox { text: "Start Zeno with Windows"; checked <=> root.opt-autostart; }
                 CheckBox { text: "Keep Zeno running in the system tray when I close the window"; checked <=> root.opt-tray; }
+                CheckBox { text: "Allow Zeno through Windows Firewall"; checked <=> root.opt-firewall; }
+                Text {
+                    text: "If Windows Security flags WinDivert64.sys, review it in Windows Security → Protection history.";
+                    font-size: 11px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
             }
 
             // 5: Ready to Install

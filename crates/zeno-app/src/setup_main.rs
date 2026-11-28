@@ -16,13 +16,13 @@ use zeno_win::{
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.2.3";
+const RELEASE_TAG: &str = "v0.2.4";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.3/Zeno.exe";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.4/Zeno.exe";
 const PAYLOAD_DLL_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.3/WinDivert.dll";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.4/WinDivert.dll";
 const PAYLOAD_SYS_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.3/WinDivert64.sys";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.4/WinDivert64.sys";
 
 fn setup_log_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -89,6 +89,7 @@ struct SetupParams {
     start_menu: bool,
     autostart: bool,
     tray_on_close: bool,
+    firewall_rule: bool,
     offline_zip: Option<PathBuf>,
 }
 
@@ -236,6 +237,9 @@ fn run_install_worker(
         }
 
         // Persist user's initial config in %LOCALAPPDATA%\Zeno\config.toml
+        if params.firewall_rule {
+            let _ = zeno_win::setup::add_firewall_rule(&exe);
+        }
         let cfg = ZenoConfig {
             install_mode: InstallMode::Installed {
                 path: params.target_dir.to_string_lossy().into_owned(),
@@ -286,6 +290,7 @@ fn parse_elevated_resume() -> Option<SetupParams> {
             start_menu: true,
             autostart: false,
             tray_on_close: true,
+            firewall_rule: true,
             offline_zip: None,
         });
     }
@@ -304,6 +309,7 @@ fn parse_elevated_resume() -> Option<SetupParams> {
         start_menu: args.iter().any(|a| a == "--start-menu"),
         autostart: args.iter().any(|a| a == "--autostart"),
         tray_on_close: args.iter().any(|a| a == "--tray"),
+        firewall_rule: args.iter().any(|a| a == "--firewall"),
         offline_zip: None,
     })
 }
@@ -349,6 +355,7 @@ fn try_silent_mode() -> Option<i32> {
         start_menu: !portable,
         autostart: false,
         tray_on_close: true,
+        firewall_rule: !portable,
         offline_zip: local_zip,
     };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -441,6 +448,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if a.get_opt_tray() {
                     args.push_str(" --tray");
                 }
+                if a.get_opt_firewall() {
+                    args.push_str(" --firewall");
+                }
                 match relaunch_elevated(&args) {
                     Ok(true) => {
                         let _ = slint::quit_event_loop();
@@ -470,6 +480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 start_menu: a.get_opt_start_menu(),
                 autostart: a.get_opt_autostart(),
                 tray_on_close: a.get_opt_tray(),
+                firewall_rule: a.get_opt_firewall(),
                 offline_zip,
             };
 
