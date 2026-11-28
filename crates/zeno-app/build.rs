@@ -3,6 +3,15 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/icons/zeno.ico");
     println!("cargo:rerun-if-changed=assets/icons/app.rc");
+    println!("cargo:rerun-if-env-changed=ZENO_EMBED_EXE");
+
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    let embedded_dst = std::path::Path::new(&out_dir).join("embedded_zeno.bin");
+    if let Ok(src) = std::env::var("ZENO_EMBED_EXE") {
+        std::fs::copy(&src, &embedded_dst).expect("Failed to copy ZENO_EMBED_EXE");
+    } else if !embedded_dst.exists() {
+        std::fs::write(&embedded_dst, b"").expect("Failed to write empty embedded_zeno.bin");
+    }
 
     #[cfg(all(windows, target_env = "gnu"))]
     {

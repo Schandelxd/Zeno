@@ -21,9 +21,10 @@ const PAYLOAD_EXE_URL: &str =
     "https://github.com/Schandelxd/Zeno/releases/download/v0.2.0/Zeno.exe";
 const MIN_REQUIRED_BYTES: u64 = 25 * 1024 * 1024;
 
-// Optional build-time pinned SHA-256 and byte size for Zeno.exe
+// Optional build-time pinned SHA-256, byte size, and embedded payload for Zeno.exe
 const PINNED_EXE_SHA256: Option<&str> = option_env!("ZENO_PAYLOAD_SHA256");
 const PINNED_EXE_SIZE: Option<&str> = option_env!("ZENO_PAYLOAD_SIZE");
+const EMBEDDED_ZENO_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_zeno.bin"));
 
 fn pinned_size() -> u64 {
     PINNED_EXE_SIZE
@@ -82,9 +83,11 @@ fn run_install_worker(
     if let Some(ref zip_path) = params.offline_zip {
         on_progress("Extracting offline package…", &zip_path.to_string_lossy(), 35);
         extract_offline_payload(zip_path, &staging).map_err(|e| (3, e.to_string()))?;
+    } else if !EMBEDDED_ZENO_EXE.is_empty() {
+        on_progress("Extracting Zeno 0.2.1…", "Self-contained verified payload", 45);
+        std::fs::write(&staged_exe, EMBEDDED_ZENO_EXE).map_err(|e| (4, e.to_string()))?;
     } else {
-        // Check if Zeno-Payload.zip sits next to Zeno-Setup.exe first? No, online stub downloads unless user picks offline or offline zip is passed.
-        on_progress("Downloading Zeno 0.2.0…", PAYLOAD_EXE_URL, 20);
+        on_progress("Downloading Zeno 0.2.1…", PAYLOAD_EXE_URL, 20);
         download_file_winhttp(
             PAYLOAD_EXE_URL,
             &staged_exe,
@@ -165,6 +168,27 @@ fn run_install_worker(
     let _ = std::fs::remove_dir_all(&staging);
     on_progress("Finished", "", 100);
     Ok(installed_exe)
+}
+
+fn parse_elevated_resume() -> Option<SetupParams> {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--run-install") {
+        return None;
+    }
+    let dir = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--dir="))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Zeno"));
+    Some(SetupParams {
+        pick_install: true,
+        target_dir: dir,
+        desktop_shortcut: args.iter().any(|a| a == "--desktop"),
+        start_menu: args.iter().any(|a| a == "--start-menu"),
+        autostart: args.iter().any(|a| a == "--autostart"),
+        tray_on_close: args.iter().any(|a| a == "--tray"),
+        offline_zip: None,
+    })
 }
 
 fn try_silent_mode() -> Option<i32> {
@@ -284,7 +308,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         move |offline_zip: Option<PathBuf>| {
             let Some(a) = app_weak.upgrade() else { return };
             if a.get_pick_install() && !is_user_admin() {
-                match relaunch_elevated("") {
+                let mut args = format!(
+                    "--run-install \"--dir={}\"",
+                    a.get_target_path().replace('"', "")
+                );
+                if a.get_opt_desktop_shortcut() {
+                    args.push_str(" --desktop");
+                }
+                if a.get_opt_start_menu() {
+                    args.push_str(" --start-menu");
+                }
+                if a.get_opt_autostart() {
+                    args.push_str(" --autostart");
+                }
+                if a.get_opt_tray() {
+                    args.push_str(" --tray");
+                }
+                match relaunch_elevated(&args) {
                     Ok(true) => {
                         let _ = slint::quit_event_loop();
                         return;
@@ -414,6 +454,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let _ = slint::quit_event_loop();
         });
+    }
+
+    // If relaunched elevated with --run-install, jump straight to Installing and run worker
+    if let Some(resume) = parse_elevated_resume() {
+        app.set_pick_install(true);
+        app.set_target_path(SharedString::from(resume.target_dir.to_string_lossy().as_ref()));
+        app.set_opt_desktop_shortcut(resume.desktop_shortcut);
+        app.set_opt_start_menu(resume.start_menu);
+        app.set_opt_autostart(resume.autostart);
+        app.set_opt_tray(resume.tray_on_close);
+        start_install(None);
     }
 
     app.run()?;
