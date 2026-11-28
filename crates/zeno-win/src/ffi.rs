@@ -39,52 +39,65 @@ pub const WINDIVERT_FLAG_DROP: u64 = 2;
 // Address structs
 // ---------------------------------------------------------------------------
 
-/// Per-packet metadata returned by `WinDivertRecv`.
+/// Per-packet metadata returned by `WinDivertRecv` (exact 80-byte WinDivert 2.2 ABI).
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct WINDIVERT_ADDRESS {
     /// High-resolution timestamp.
     pub timestamp: i64,
-    /// Layer that captured the packet.
-    pub layer: u32,
-    /// Capture event kind.
-    pub event: u32,
-    /// Bitfield: Sniffed, Outbound, Loopback, Impostor, IPv6, etc.
-    pub flags: u32,
-    /// Reserved — must be zero.
-    pub reserved: u32,
-    /// Network-layer-specific data.
-    pub network: WINDIVERT_DATA_NETWORK,
+    /// Packed bitfield: Layer:8 | Event:8 | Sniffed:1 | Outbound:1 | Loopback:1 |
+    /// Impostor:1 | IPv6:1 | IPChecksum:1 | TCPChecksum:1 | UDPChecksum:1 | Reserved1:8.
+    pub bitfield: u32,
+    /// Reserved2.
+    pub reserved2: u32,
+    /// Union payload (64 bytes in WinDivert 2.x; Network is first 8 bytes).
+    pub union_data: [u8; 64],
 }
 
-impl WINDIVERT_ADDRESS {
-    /// Returns `true` when the `Outbound` bit (bit 0 of the second nibble)
-    /// is set, meaning the packet was sent by this host.
-    #[inline]
-    pub fn is_outbound(&self) -> bool {
-        // Bit 1 in the flags bitfield (0-indexed).
-        (self.flags & 0x2) != 0
-    }
-
-    /// Set or clear the `Outbound` direction bit.
-    #[inline]
-    pub fn set_outbound(&mut self, outbound: bool) {
-        if outbound {
-            self.flags |= 0x2;
-        } else {
-            self.flags &= !0x2;
+impl Default for WINDIVERT_ADDRESS {
+    fn default() -> Self {
+        Self {
+            timestamp: 0,
+            bitfield: 0,
+            reserved2: 0,
+            union_data: [0u8; 64],
         }
     }
 }
 
-/// Network-layer address data (interface indices).
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct WINDIVERT_DATA_NETWORK {
-    /// Interface index.
-    pub if_idx: u32,
-    /// Sub-interface index.
-    pub sub_if_idx: u32,
+impl WINDIVERT_ADDRESS {
+    /// Returns `true` when the `Outbound` bit (bit 17) is set.
+    #[inline]
+    pub fn is_outbound(&self) -> bool {
+        (self.bitfield & (1 << 17)) != 0
+    }
+
+    /// Set or clear the `Outbound` bit (bit 17).
+    #[inline]
+    pub fn set_outbound(&mut self, outbound: bool) {
+        if outbound {
+            self.bitfield |= 1 << 17;
+        } else {
+            self.bitfield &= !(1 << 17);
+        }
+    }
+
+    /// Set or clear the `Impostor` bit (bit 19).
+    #[inline]
+    pub fn set_impostor(&mut self, impostor: bool) {
+        if impostor {
+            self.bitfield |= 1 << 19;
+        } else {
+            self.bitfield &= !(1 << 19);
+        }
+    }
+
+    /// Clear `IPChecksum` (bit 21) and `TCPChecksum` (bit 22) offload flags so the
+    /// NIC transmits our exact software TCP checksum without overwriting it.
+    #[inline]
+    pub fn clear_tcp_checksum_offload(&mut self) {
+        self.bitfield &= !(1 << 22);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +128,7 @@ pub type WinDivertSendFn = unsafe extern "C" fn(
 pub type WinDivertHelperCalcChecksumsFn = unsafe extern "C" fn(
     packet: *mut u8,
     packet_len: u32,
-    addr: *const WINDIVERT_ADDRESS,
+    addr: *mut WINDIVERT_ADDRESS,
     flags: u64,
 ) -> i32;
 
@@ -326,16 +339,16 @@ impl<'a> WinDivertHandle<'a> {
         Ok(send_len as usize)
     }
 
-    /// Recalculate IP/TCP/UDP checksums in `packet`.
-    pub fn calc_checksums(&self, packet: &mut [u8], addr: &WINDIVERT_ADDRESS) -> Result<()> {
+    /// Recalculate IP/TCP/UDP checksums in `packet` and update offload flags in `addr`.
+    pub fn calc_checksums(&self, packet: &mut [u8], addr: &mut WINDIVERT_ADDRESS) -> Result<()> {
         // SAFETY: `packet` is a valid, mutable buffer and `addr` is a valid
-        // pointer.  Flags = 0 means recalculate all checksums.
+        // mutable pointer.  Flags = 0 recalculates checksums and clears offload bits.
         let ok = unsafe {
             (self.lib.calc_checksums)(
                 packet.as_mut_ptr(),
                 packet.len() as u32,
-                addr,
-                0, // flags — recalculate all
+                addr as *mut WINDIVERT_ADDRESS,
+                0,
             )
         };
         if ok == 0 {

@@ -16,9 +16,9 @@ use zeno_win::{
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.2.8";
+const RELEASE_TAG: &str = "v0.2.9";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.8/Zeno.exe";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.9/Zeno.exe";
 const WINDIVERT_ZIP_URL: &str =
     "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip";
 const WINDIVERT_ZIP_SIZE: u64 = 405137;

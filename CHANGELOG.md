@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.9 (2026-11-29) — Repair Update
+- Fixed `WINDIVERT_ADDRESS` C ABI layout (`80` bytes matching WinDivert 2.2.2 instead of `32` bytes) and explicitly cleared `TCPChecksum` offload + set `Impostor` on decoy packets so hardware NICs do not overwrite corrupted decoy checksums.
+- Added full IPv6 TCP/443 desync support alongside IPv4, and added handling for >1460-byte multi-segment TLS 1.3 post-quantum (`ML-KEM`) ClientHellos used by Firefox/Zen/Chrome.
+- Moved all health-check probes off the UI thread (parallel probes) and deduplicated tray `NIM_MODIFY` calls for instant, stutter-free UI responsiveness and smoother hover transitions.
+- Updated `README.md` with complete installation, repair, and troubleshooting steps.
+
 ## v0.2.8 (2026-11-28)
 - Wired `on_close_requested` so closing via Alt+F4 or Taskbar also hides Zeno to the Windows system tray when `close_to_tray` is enabled, keeping the bypass running in the background.
 - Added `#[serde(default)]` backwards-compatible config migration and guarded the 90s health timer during active TTL searches.

@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use zeno_core::backend::{BackendMetrics, DesyncBackend};
 use zeno_core::fragmenter::fragment_hello;
+use zeno_core::health::build_probe_client_hello;
 use zeno_core::strategy::{DecoyMethod, Strategy};
 use zeno_core::tls::{build_decoy_hello, is_client_hello, parse_client_hello};
 
@@ -56,26 +57,31 @@ impl WinDivertBackend {
             return Ok(false);
         }
 
-        let Ok(parsed) = parse_client_hello(payload) else {
-            handle.send(packet, addr)?;
-            return Ok(false);
+        // Build decoy ClientHello: use exact-structure decoy when full ClientHello fits in one TCP
+        // segment, or compact probe decoy when browsers send >1460-byte ML-KEM ClientHellos across segments.
+        let decoy_payload = if let Ok(parsed) = parse_client_hello(payload) {
+            build_decoy_hello(&parsed, &strategy.decoy_sni)
+                .unwrap_or_else(|_| build_probe_client_hello(&strategy.decoy_sni))
+        } else {
+            build_probe_client_hello(&strategy.decoy_sni)
         };
 
-        // 1. Build and inject decoy ClientHello
-        if let Ok(decoy_payload) = build_decoy_hello(&parsed, &strategy.decoy_sni)
-            && let Ok(mut decoy_pkt) = build_fragment_packet(packet, ip, tcp, &decoy_payload, 0)
-        {
-            let _ = handle.calc_checksums(&mut decoy_pkt, addr);
+        // 1. Inject decoy ClientHello with Impostor flag and cleared TCP checksum offload
+        if let Ok(mut decoy_pkt) = build_fragment_packet(packet, ip, tcp, &decoy_payload, 0) {
+            let mut decoy_addr = *addr;
+            decoy_addr.set_impostor(true);
+            let _ = handle.calc_checksums(&mut decoy_pkt, &mut decoy_addr);
             match strategy.decoy_method {
                 DecoyMethod::WrongChecksum => {
                     let _ = corrupt_tcp_checksum(&mut decoy_pkt, ip.header_len);
+                    decoy_addr.clear_tcp_checksum_offload();
                 }
                 DecoyMethod::LowTtl(ttl) => {
                     let _ = set_ttl(&mut decoy_pkt, ttl);
-                    let _ = handle.calc_checksums(&mut decoy_pkt, addr);
+                    let _ = handle.calc_checksums(&mut decoy_pkt, &mut decoy_addr);
                 }
             }
-            let _ = handle.send(&decoy_pkt, addr);
+            let _ = handle.send(&decoy_pkt, &decoy_addr);
         }
 
         // 2. Fragment real ClientHello and inject in strategy order
@@ -83,8 +89,9 @@ impl WinDivertBackend {
         for frag in fragments {
             let mut frag_pkt =
                 build_fragment_packet(packet, ip, tcp, &frag.data, frag.seq_offset as u32)?;
-            handle.calc_checksums(&mut frag_pkt, addr)?;
-            handle.send(&frag_pkt, addr)?;
+            let mut frag_addr = *addr;
+            handle.calc_checksums(&mut frag_pkt, &mut frag_addr)?;
+            handle.send(&frag_pkt, &frag_addr)?;
         }
 
         Ok(true)

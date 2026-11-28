@@ -220,6 +220,17 @@ fn probe_site(site: &str, timeout: Duration) -> HealthCheckResult {
     }
 }
 
+fn probe_sites_parallel(sites: &[String], timeout: Duration) -> Vec<HealthCheckResult> {
+    let handles: Vec<_> = sites
+        .iter()
+        .map(|s| {
+            let site = s.clone();
+            std::thread::spawn(move || probe_site(&site, timeout))
+        })
+        .collect();
+    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+}
+
 fn apply_theme(app: &App, idx: i32) {
     let dark = match idx {
         1 => false,
@@ -403,14 +414,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // System tray integration
+    // System tray integration (updates tray icon only when running state changes)
     let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayEvent>();
     let tray_handle = Rc::new(TrayHandle::spawn(tray_tx));
+    let last_tray_active = Rc::new(std::cell::Cell::new(None::<bool>));
     let tray_timer = slint::Timer::default();
     {
         let app_weak = app.as_weak();
         let be = Rc::clone(&backend);
         let th = Rc::clone(&tray_handle);
+        let last_act = Rc::clone(&last_tray_active);
         tray_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(120),
@@ -426,7 +439,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         TrayEvent::ToggleBypass => {
                             if let Some(a) = app_weak.upgrade() {
                                 a.invoke_toggle_bypass();
-                                th.set_active(be.borrow().is_running());
                             }
                         }
                         TrayEvent::Quit => {
@@ -435,7 +447,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                th.set_active(be.borrow().is_running());
+                let now_active = be.borrow().is_running();
+                if last_act.get() != Some(now_active) {
+                    last_act.set(Some(now_active));
+                    th.set_active(now_active);
+                }
+            },
+        );
+    }
+
+    // Shared non-blocking health-check result channel
+    let health_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<Vec<HealthCheckResult>>>>> =
+        Rc::new(RefCell::new(None));
+    let health_poll_timer = slint::Timer::default();
+    {
+        let app_weak = app.as_weak();
+        let mgr = Rc::clone(&state_mgr);
+        let be = Rc::clone(&backend);
+        let logs = Rc::clone(&logs_rc);
+        let h_rx = Rc::clone(&health_rx);
+        health_poll_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(80),
+            move || {
+                let finished = if let Some(ref rx) = *h_rx.borrow() {
+                    rx.try_recv().ok()
+                } else {
+                    None
+                };
+                if let Some(results) = finished {
+                    *h_rx.borrow_mut() = None;
+                    let Some(app) = app_weak.upgrade() else {
+                        return;
+                    };
+                    if !be.borrow().is_running() {
+                        return;
+                    }
+                    let mut mgr_b = mgr.borrow_mut();
+                    let mut logs_b = logs.borrow_mut();
+                    for r in &results {
+                        logs_b.push(format!("{} {:?}", r.site, r.status));
+                    }
+                    if let Some(new_strat) = mgr_b.on_health_results(&results) {
+                        let _ = be.borrow_mut().apply(&new_strat);
+                    }
+                    sync_ui(&app, &mgr_b, &logs_b);
+                }
             },
         );
     }
@@ -450,12 +507,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Toggle bypass
+    // Toggle bypass (non-blocking: starts driver and probes sites on a background thread)
     {
         let app_weak = app.as_weak();
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
         let logs = Rc::clone(&logs_rc);
+        let h_rx = Rc::clone(&health_rx);
         app.on_toggle_bypass(move || {
             let Some(app) = app_weak.upgrade() else {
                 return;
@@ -465,6 +523,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut logs_b = logs.borrow_mut();
 
             if be_b.is_running() {
+                *h_rx.borrow_mut() = None;
                 if let Err(e) = be_b.stop() {
                     mgr_b.on_error(e.to_string());
                     logs_b.push(format!("Stop failed: {e}"));
@@ -496,18 +555,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(()) => {
                         mgr_b.mark_running();
                         logs_b.push("Bypass started");
-                        let results: Vec<HealthCheckResult> = mgr_b
-                            .health
-                            .sites
-                            .iter()
-                            .map(|s| probe_site(&s.site, Duration::from_secs(3)))
-                            .collect();
-                        for r in &results {
-                            logs_b.push(format!("{} {:?}", r.site, r.status));
-                        }
-                        if let Some(new_strat) = mgr_b.on_health_results(&results) {
-                            let _ = be_b.apply(&new_strat);
-                        }
+                        let sites: Vec<String> =
+                            mgr_b.health.sites.iter().map(|s| s.site.clone()).collect();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        *h_rx.borrow_mut() = Some(rx);
+                        std::thread::spawn(move || {
+                            let results = probe_sites_parallel(&sites, Duration::from_secs(2));
+                            let _ = tx.send(results);
+                        });
                     }
                     Err(e) => {
                         mgr_b.on_error(e.to_string());
@@ -953,10 +1008,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let (tx, rx) = std::sync::mpsc::channel::<Vec<HealthCheckResult>>();
                     *rx_cell.borrow_mut() = Some(rx);
                     std::thread::spawn(move || {
-                        let res: Vec<HealthCheckResult> = sites
-                            .iter()
-                            .map(|s| probe_site(s, Duration::from_secs(2)))
-                            .collect();
+                        let res = probe_sites_parallel(&sites, Duration::from_secs(2));
                         let _ = tx.send(res);
                     });
                 }
@@ -964,35 +1016,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Periodic health check timer
+    // Periodic health check timer (non-blocking parallel probes)
     let timer = slint::Timer::default();
     {
-        let app_weak = app.as_weak();
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
-        let logs = Rc::clone(&logs_rc);
+        let h_rx = Rc::clone(&health_rx);
         let interval = Duration::from_secs(cfg.check_interval_secs.max(10));
         timer.start(slint::TimerMode::Repeated, interval, move || {
-            let Some(app) = app_weak.upgrade() else {
-                return;
-            };
             if !be.borrow().is_running() || mgr.borrow().state == AppState::Searching {
                 return;
             }
-            let mut mgr_b = mgr.borrow_mut();
-            let results: Vec<HealthCheckResult> = mgr_b
+            if h_rx.borrow().is_some() {
+                return;
+            }
+            let sites: Vec<String> = mgr
+                .borrow()
                 .health
                 .sites
                 .iter()
-                .map(|s| probe_site(&s.site, Duration::from_secs(3)))
+                .map(|s| s.site.clone())
                 .collect();
-            for r in &results {
-                logs.borrow_mut().push(format!("{} {:?}", r.site, r.status));
-            }
-            if let Some(new_strat) = mgr_b.on_health_results(&results) {
-                let _ = be.borrow_mut().apply(&new_strat);
-            }
-            sync_ui(&app, &mgr_b, &logs.borrow());
+            let (tx, rx) = std::sync::mpsc::channel();
+            *h_rx.borrow_mut() = Some(rx);
+            std::thread::spawn(move || {
+                let results = probe_sites_parallel(&sites, Duration::from_secs(2));
+                let _ = tx.send(results);
+            });
         });
     }
 

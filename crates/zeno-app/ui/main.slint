@@ -421,20 +421,22 @@ component HomeScreen inherits VerticalLayout {
         HorizontalLayout {
             alignment: center;
             Rectangle {
-                width: 160px;
-                height: 160px;
-                border-radius: 80px;
+                width: pw-ta.pressed ? 156px : pw-ta.has-hover ? 164px : 160px;
+                height: pw-ta.pressed ? 156px : pw-ta.has-hover ? 164px : 160px;
+                border-radius: 82px;
                 border-width: 1.5px;
-                border-color: is-on || is-tuning ? Theme.accent : is-blocked ? Theme.warning : Theme.hairline;
+                border-color: is-on || is-tuning ? Theme.accent : is-blocked ? Theme.warning : (pw-ta.has-hover ? Theme.ink : Theme.hairline);
                 background: is-on ? Theme.accent : pw-ta.has-hover ? Theme.hover : Theme.surface;
-                animate background { duration: 200ms; easing: ease-out; }
-                animate border-color { duration: 200ms; easing: ease-out; }
+                animate width { duration: 150ms; easing: ease-out; }
+                animate height { duration: 150ms; easing: ease-out; }
+                animate background { duration: 150ms; easing: ease-out; }
+                animate border-color { duration: 150ms; easing: ease-out; }
 
                 IconPower {
-                    x: 60px;
-                    y: 60px;
+                    x: (parent.width - 40px) / 2;
+                    y: (parent.height - 40px) / 2;
                     stroke: is-on ? Theme.on-accent : is-tuning ? Theme.accent : is-blocked ? Theme.warning : Theme.ink;
-                    animate stroke { duration: 200ms; easing: ease-out; }
+                    animate stroke { duration: 150ms; easing: ease-out; }
                 }
 
                 pw-ta := TouchArea {
