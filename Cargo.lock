@@ -6056,7 +6056,7 @@ checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
 
 [[package]]
 name = "zeno-app"
-version = "0.1.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -6074,7 +6074,7 @@ dependencies = [
 
 [[package]]
 name = "zeno-core"
-version = "0.1.0"
+version = "0.4.1"
 dependencies = [
  "proptest",
  "serde",
@@ -6084,7 +6084,7 @@ dependencies = [
 
 [[package]]
 name = "zeno-win"
-version = "0.1.0"
+version = "0.4.1"
 dependencies = [
  "hex",
  "sha2",

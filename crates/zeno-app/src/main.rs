@@ -7,8 +7,8 @@ use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use zeno_core::backend::DesyncBackend;
 use zeno_core::config::{InstallMode, Theme as CfgTheme, ZenoConfig, validate_hostname};
@@ -24,17 +24,53 @@ use zeno_core::strategy::{
 };
 use zeno_core::ttl_search::TtlSearchState;
 use zeno_win::driver::stop_windivert_service;
-use zeno_win::setup::{WindowsSetupOps, install_atomic, uninstall_atomic};
+use zeno_win::setup::{SetupOps, WindowsSetupOps, install_atomic, uninstall_atomic};
 use zeno_win::{
-    GoodbyeDpiBackend, InstallRequest, SingleInstanceGuard, TrayEvent, TrayHandle, current_utc_iso,
-    diagnose_site, drag_active_window, ensure_embedded_vendor_files, focus_existing_window,
-    is_user_admin, is_windows_dark_theme, kill_stale_goodbyedpi, probe_sites_https_parallel,
-    relaunch_elevated, run_https_speed_test, windows_os_summary,
+    GoodbyeDpiBackend, InstallRequest, SingleInstanceGuard, SingleInstanceIpcServer, TrayEvent,
+    TrayHandle, close_legacy_unelevated_zeno, current_utc_iso, diagnose_site, drag_active_window,
+    ensure_embedded_vendor_files, focus_existing_window, is_user_admin, is_windows_dark_theme,
+    kill_stale_goodbyedpi, probe_sites_https_parallel, run_https_speed_test,
+    signal_existing_instance, windows_os_summary,
 };
 
 slint::include_modules!();
 
-const APP_VERSION: &str = "0.4.0";
+const APP_VERSION: &str = "0.4.1";
+
+static APP_LOG_PATH: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+
+fn init_app_log(cfg: &ZenoConfig) {
+    let dir = cfg.data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("app.log");
+    let lock = APP_LOG_PATH.get_or_init(|| Mutex::new(path.clone()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = path;
+    }
+}
+
+fn log_app(msg: &str) {
+    let Some(lock) = APP_LOG_PATH.get() else {
+        return;
+    };
+    let Ok(path) = lock.lock() else {
+        return;
+    };
+    if let Ok(meta) = std::fs::metadata(&*path)
+        && meta.len() > 2 * 1024 * 1024
+    {
+        let mut rotated = path.clone();
+        rotated.set_extension("log.1");
+        let _ = std::fs::rename(&*path, rotated);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&*path)
+    {
+        let _ = writeln!(f, "[{}] {}", current_utc_iso(), msg);
+    }
+}
 
 // Embedded self-contained GoodbyeDPI 0.2.3rc3-2 + WinDivert 2.2 payload (identical to Sidestep)
 const EMBEDDED_GOODBYEDPI_EXE: &[u8] =
@@ -350,14 +386,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let (cfg, first_run) = if cfg!(feature = "preview") {
+        (ZenoConfig::default(), false)
+    } else {
+        load_existing_config()
+    };
+    init_app_log(&cfg);
+
+    let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
+    log_app(&format!(
+        "Launch pid={} admin={} minimized_arg={} start_minimized={} close_to_tray={} install_mode={:?}",
+        std::process::id(),
+        is_user_admin(),
+        start_minimized_arg,
+        cfg.start_minimized,
+        cfg.close_to_tray,
+        cfg.install_mode
+    ));
+
+    if !cfg!(feature = "preview") && is_user_admin() {
+        let closed_legacy = close_legacy_unelevated_zeno();
+        if closed_legacy > 0 {
+            log_app(&format!(
+                "Closed {closed_legacy} legacy non-elevated Zeno.exe process(es)"
+            ));
+        }
+    }
+
     let _instance_guard = if !cfg!(feature = "preview") {
         match SingleInstanceGuard::try_acquire() {
-            Ok(Some(g)) => Some(g),
+            Ok(Some(g)) => {
+                log_app("Acquired single-instance mutex");
+                Some(g)
+            }
             Ok(None) => {
-                let _ = focus_existing_window("Zeno");
+                let signalled = signal_existing_instance();
+                if !signalled {
+                    let _ = focus_existing_window("Zeno");
+                }
+                log_app(&format!(
+                    "Existing instance detected; signal_ipc={signalled}; exiting second launch"
+                ));
                 return Ok(());
             }
-            Err(_) => None,
+            Err(e) => {
+                log_app(&format!("Single-instance mutex error: {e}"));
+                None
+            }
         }
     } else {
         None
@@ -372,16 +447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter("zeno=info")
         .init();
 
-    let (cfg, mut first_run) = if cfg!(feature = "preview") {
-        (ZenoConfig::default(), false)
-    } else {
-        load_existing_config()
-    };
-    if std::env::args().any(|a| a == "--install-prompt") {
-        first_run = true;
-    }
-    let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
-    let auto_turn_on_arg = std::env::args().any(|a| a == "--turn-on");
+    let start_hidden = !first_run && (start_minimized_arg || cfg.start_minimized);
 
     let logs_rc = Rc::new(RefCell::new(LogBuffer::default()));
     let last_diag_report: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -394,13 +460,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_rc = Rc::new(RefCell::new(cfg.clone()));
     let speed_cancel = Arc::new(AtomicBool::new(false));
     let speed_running = Arc::new(AtomicBool::new(false));
+    let window_visible = Rc::new(Cell::new(!start_hidden));
 
     let app = App::new()?;
     app.set_version_text(SharedString::from(APP_VERSION));
     if first_run {
         app.set_current_page(SharedString::from("firstrun"));
-    } else if start_minimized_arg || cfg.start_minimized {
-        app.window().set_minimized(true);
     }
 
     let is_installed = matches!(cfg.install_mode, InstallMode::Installed { .. });
@@ -409,6 +474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_auto_enable(cfg.auto_enable_on_launch);
     app.set_start_minimized(cfg.start_minimized);
     app.set_close_to_tray(cfg.close_to_tray);
+    app.set_show_tray_notice(cfg.show_tray_notice);
     app.set_speed_host(SharedString::from(&cfg.speed_test_host));
     app.set_max_payload(cfg.strategy.max_payload);
     app.set_block_quic(cfg.strategy.block_quic);
@@ -444,6 +510,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_mgr
             .borrow_mut()
             .on_error("Zeno’s driver files are missing or damaged");
+        log_app("Driver/vendor verification failed at startup");
     }
 
     logs_rc
@@ -458,8 +525,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let logs = Rc::clone(&logs_rc);
         app.on_repair_driver(move || {
             if !is_user_admin() {
-                if let Ok(true) = relaunch_elevated("") {
-                    let _ = slint::quit_event_loop();
+                if let Some(a) = app_weak.upgrade() {
+                    a.set_status_sub(SharedString::from(
+                        "Restart Zeno as Administrator to repair driver files.",
+                    ));
                 }
                 return;
             }
@@ -471,6 +540,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         logs.borrow_mut()
                             .push("Restored GoodbyeDPI & WinDivert files");
                         sync_ui(&a, &mgr.borrow(), &logs.borrow());
+                        log_app("Restored vendor binaries cleanly");
                     }
                 }
                 Err(e) => {
@@ -489,6 +559,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // System tray integration (register BEFORE showing or hiding window)
+    let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayEvent>();
+    let tray_handle = Rc::new(RefCell::new(TrayHandle::spawn(tray_tx.clone())));
+    let _ipc_server = if !cfg!(feature = "preview") {
+        let tx_ipc = tray_tx;
+        SingleInstanceIpcServer::start(move || {
+            let _ = tx_ipc.send(TrayEvent::OpenWindow);
+        })
+    } else {
+        None
+    };
+
+    let show_window_from_tray = {
+        let app_weak = app.as_weak();
+        let mgr = Rc::clone(&state_mgr);
+        let logs = Rc::clone(&logs_rc);
+        let vis = Rc::clone(&window_visible);
+        move || {
+            if let Some(a) = app_weak.upgrade() {
+                vis.set(true);
+                sync_ui(&a, &mgr.borrow(), &logs.borrow());
+                let _ = a.show();
+                a.window().set_minimized(false);
+                let _ = focus_existing_window("Zeno");
+                log_app("Restored window from tray / IPC");
+            }
+        }
+    };
+
+    let hide_window_to_tray = {
+        let app_weak = app.as_weak();
+        let cfg_rc = Rc::clone(&config_rc);
+        let th = Rc::clone(&tray_handle);
+        let vis = Rc::clone(&window_visible);
+        let be = Rc::clone(&backend);
+        move || {
+            if let Some(a) = app_weak.upgrade() {
+                vis.set(false);
+                let _ = a.hide();
+                let mut cfg_b = cfg_rc.borrow_mut();
+                log_app(&format!(
+                    "Window hidden to system tray (bypass_running={})",
+                    be.borrow().is_running()
+                ));
+                if cfg_b.show_tray_notice && !cfg_b.tray_notice_shown {
+                    cfg_b.tray_notice_shown = true;
+                    let _ = cfg_b.save(&config_path(&cfg_b));
+                    th.borrow()
+                        .show_notice("Zeno", "Zeno is still running in the tray.");
+                    log_app("Shown first-close tray notification");
+                }
+            }
+        }
+    };
+
+    let quit_application = {
+        let be = Rc::clone(&backend);
+        let th = Rc::clone(&tray_handle);
+        move |reason: &str| {
+            log_app(&format!("Quitting Zeno: {reason}"));
+            let _ = be.borrow_mut().stop();
+            if !cfg!(feature = "preview") {
+                kill_stale_goodbyedpi();
+                stop_windivert_service();
+            }
+            th.borrow_mut().shutdown();
+            let _ = slint::quit_event_loop();
+        }
+    };
+
     // Window chrome controls
     app.on_drag_window(move || {
         drag_active_window();
@@ -502,39 +642,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     {
-        let app_weak = app.as_weak();
-        let be = Rc::clone(&backend);
         let cfg_rc = Rc::clone(&config_rc);
+        let hide_fn = hide_window_to_tray.clone();
+        let quit_fn = quit_application.clone();
         app.on_close_window(move || {
-            if cfg_rc.borrow().close_to_tray
-                && let Some(a) = app_weak.upgrade()
-            {
-                let _ = a.hide();
-                return;
+            if cfg_rc.borrow().close_to_tray {
+                hide_fn();
+            } else {
+                quit_fn("Titlebar close with close_to_tray=false");
             }
-            let _ = be.borrow_mut().stop();
-            let _ = slint::quit_event_loop();
         });
     }
     {
-        let app_weak = app.as_weak();
-        let be = Rc::clone(&backend);
         let cfg_rc = Rc::clone(&config_rc);
+        let hide_fn = hide_window_to_tray.clone();
+        let quit_fn = quit_application.clone();
         app.window().on_close_requested(move || {
-            if cfg_rc.borrow().close_to_tray
-                && let Some(a) = app_weak.upgrade()
-            {
-                let _ = a.hide();
-                return slint::CloseRequestResponse::KeepWindowShown;
+            if cfg_rc.borrow().close_to_tray {
+                hide_fn();
+                slint::CloseRequestResponse::KeepWindowShown
+            } else {
+                quit_fn("OS window close with close_to_tray=false");
+                slint::CloseRequestResponse::HideWindow
             }
-            let _ = be.borrow_mut().stop();
-            slint::CloseRequestResponse::HideWindow
         });
     }
 
-    // System tray integration
-    let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayEvent>();
-    let tray_handle = Rc::new(TrayHandle::spawn(tray_tx));
     let last_tray_active = Rc::new(Cell::new(None::<bool>));
     let tray_timer = slint::Timer::default();
     {
@@ -542,16 +675,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let be = Rc::clone(&backend);
         let th = Rc::clone(&tray_handle);
         let last_act = Rc::clone(&last_tray_active);
+        let vis = Rc::clone(&window_visible);
+        let show_fn = show_window_from_tray.clone();
+        let hide_fn = hide_window_to_tray;
+        let quit_fn = quit_application.clone();
         tray_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(120),
             move || {
                 while let Ok(ev) = tray_rx.try_recv() {
                     match ev {
-                        TrayEvent::OpenWindow => {
+                        TrayEvent::OpenWindow => show_fn(),
+                        TrayEvent::ToggleWindow => {
+                            if vis.get() {
+                                hide_fn();
+                            } else {
+                                show_fn();
+                            }
+                        }
+                        TrayEvent::BalloonClicked => {
+                            show_fn();
                             if let Some(a) = app_weak.upgrade() {
-                                let _ = a.show();
-                                a.window().set_minimized(false);
+                                a.set_current_page(SharedString::from("settings"));
                             }
                         }
                         TrayEvent::ToggleBypass => {
@@ -560,15 +705,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         TrayEvent::Quit => {
-                            let _ = be.borrow_mut().stop();
-                            let _ = slint::quit_event_loop();
+                            quit_fn("Tray Quit menu item");
+                            return;
                         }
                     }
                 }
                 let now_active = be.borrow().is_running();
                 if last_act.get() != Some(now_active) {
                     last_act.set(Some(now_active));
-                    th.set_active(now_active);
+                    th.borrow().set_active(now_active);
                 }
             },
         );
@@ -590,6 +735,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let h_rx = Rc::clone(&health_rx);
         let d_run = Rc::clone(&diag_running);
         let init_dispatched = Rc::clone(&initial_probe_dispatched);
+        let vis = Rc::clone(&window_visible);
 
         health_poll_timer.start(
             slint::TimerMode::Repeated,
@@ -606,7 +752,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for line in gdpi_lines.drain(..) {
                         logs_b.push(line);
                     }
-                    sync_ui(&app, &mgr.borrow(), &logs_b);
+                    if vis.get() {
+                        sync_ui(&app, &mgr.borrow(), &logs_b);
+                    }
                 }
 
                 if d_run.get() {
@@ -621,9 +769,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     init_dispatched.set(false);
                     let mut mgr_b = mgr.borrow_mut();
                     let mut logs_b = logs.borrow_mut();
+                    log_app(&exit_msg);
                     logs_b.push(exit_msg);
                     mgr_b.on_error("GoodbyeDPI stopped unexpectedly. Check Logs.");
-                    sync_ui(&app, &mgr_b, &logs_b);
+                    if vis.get() {
+                        sync_ui(&app, &mgr_b, &logs_b);
+                    }
                     return;
                 }
 
@@ -636,7 +787,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     mgr.borrow_mut().mark_running();
                     logs.borrow_mut()
                         .push("GoodbyeDPI filter activated; checking test sites…");
-                    sync_ui(&app, &mgr.borrow(), &logs.borrow());
+                    if vis.get() {
+                        sync_ui(&app, &mgr.borrow(), &logs.borrow());
+                    }
 
                     let sites: Vec<String> = mgr
                         .borrow()
@@ -704,7 +857,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             HealthStatus::Unknown => {}
                         }
                     }
-                    sync_ui(&app, &mgr_b, &logs_b);
+                    if vis.get() {
+                        sync_ui(&app, &mgr_b, &logs_b);
+                    }
                 }
             },
         );
@@ -748,20 +903,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 if !cfg!(feature = "preview") && !is_user_admin() {
-                    match relaunch_elevated("--turn-on") {
-                        Ok(true) => {
-                            let _ = slint::quit_event_loop();
-                            return;
-                        }
-                        _ => {
-                            mgr_b.on_error(
-                                "Administrator permission is required for GoodbyeDPI & WinDivert.",
-                            );
-                            logs_b.push("Elevation declined by user");
-                            sync_ui(&app, &mgr_b, &logs_b);
-                            return;
-                        }
-                    }
+                    mgr_b.on_error(
+                        "Administrator permission is required. Please relaunch Zeno as Administrator.",
+                    );
+                    logs_b.push("Bypass blocked: Zeno is not running as Administrator");
+                    log_app("Bypass blocked because process is not elevated");
+                    sync_ui(&app, &mgr_b, &logs_b);
+                    return;
                 }
                 if !cfg!(feature = "preview")
                     && let Err(e) = ensure_vendor_ready()
@@ -953,11 +1101,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             let mut cfg_b = cfg_rc.borrow_mut();
-            cfg_b.autostart =
-                app.get_autostart() && matches!(cfg_b.install_mode, InstallMode::Installed { .. });
+            let prev_auto = cfg_b.autostart;
+            let installed_path = match &cfg_b.install_mode {
+                InstallMode::Installed { path } => Some(PathBuf::from(path)),
+                InstallMode::Portable => None,
+            };
+            cfg_b.autostart = app.get_autostart() && installed_path.is_some();
             cfg_b.auto_enable_on_launch = app.get_auto_enable();
             cfg_b.start_minimized = app.get_start_minimized();
             cfg_b.close_to_tray = app.get_close_to_tray();
+            cfg_b.show_tray_notice = app.get_show_tray_notice();
             cfg_b.theme = match app.get_appearance_idx() {
                 1 => CfgTheme::Light,
                 2 => CfgTheme::Dark,
@@ -968,7 +1121,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 2 => 300,
                 _ => 90,
             };
+            if cfg_b.autostart != prev_auto
+                && let Some(dir) = installed_path
+                && !cfg!(feature = "preview")
+            {
+                let mut ops = WindowsSetupOps;
+                if cfg_b.autostart {
+                    let _ = ops.create_autostart_task(&dir.join("Zeno.exe"));
+                } else {
+                    let _ = ops.remove_autostart_task();
+                }
+            }
             let _ = cfg_b.save(&config_path(&cfg_b));
+            log_app(&format!(
+                "Settings saved: close_to_tray={} show_tray_notice={} start_minimized={} autostart={}",
+                cfg_b.close_to_tray,
+                cfg_b.show_tray_notice,
+                cfg_b.start_minimized,
+                cfg_b.autostart
+            ));
         });
     }
 
@@ -1323,18 +1494,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(app) = app_weak.upgrade() else { return };
             if app.get_pick_install() {
                 if !cfg!(feature = "preview") && !is_user_admin() {
-                    match relaunch_elevated("--install-prompt") {
-                        Ok(true) => {
-                            let _ = slint::quit_event_loop();
-                            return;
-                        }
-                        _ => {
-                            app.set_setup_error(SharedString::from(
-                                "Administrator permission was declined. Choose Portable or try again.",
-                            ));
-                            return;
-                        }
-                    }
+                    app.set_setup_error(SharedString::from(
+                        "Administrator permission is required. Choose Portable or relaunch as Administrator.",
+                    ));
+                    return;
                 }
 
                 let target = PathBuf::from(app.get_install_path().to_string());
@@ -1420,6 +1583,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let busy = Rc::clone(&ttl_probe_busy);
         let rx_cell = Rc::clone(&ttl_rx);
         let d_run = Rc::clone(&diag_running);
+        let vis = Rc::clone(&window_visible);
         ttl_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(150),
@@ -1476,7 +1640,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or_else(|| format!("State -> {:?}", mgr_b.state)),
                     };
                     logs.borrow_mut().push(msg);
-                    sync_ui(&app, &mgr_b, &logs.borrow());
+                    if vis.get() {
+                        sync_ui(&app, &mgr_b, &logs.borrow());
+                    }
                     return;
                 }
 
@@ -1536,19 +1702,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Automatically turn on if relaunched elevated via --turn-on or auto_enable_on_launch (when admin)
-    if (auto_turn_on_arg || (cfg.auto_enable_on_launch && !first_run && is_user_admin()))
-        && !app.get_driver_damaged()
-    {
+    // Automatically turn on if auto_enable_on_launch is enabled (already elevated via manifest)
+    if cfg.auto_enable_on_launch && !first_run && is_user_admin() && !app.get_driver_damaged() {
         app.invoke_toggle_bypass();
     }
 
-    app.run()?;
+    if start_hidden {
+        log_app("Starting hidden in system tray (--minimized / start_minimized)");
+    } else {
+        app.show()?;
+    }
 
+    slint::run_event_loop_until_quit()?;
+
+    log_app("Event loop exited; cleaning up driver, tray, and IPC");
     let _ = backend.borrow_mut().stop();
     if !cfg!(feature = "preview") {
         kill_stale_goodbyedpi();
         stop_windivert_service();
     }
+    tray_handle.borrow_mut().shutdown();
     Ok(())
 }

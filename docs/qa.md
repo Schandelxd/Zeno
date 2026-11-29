@@ -1,22 +1,28 @@
-# Zeno QA & Verification Report
+# Zeno QA & Verification Report (`v0.4.1`)
 
-## Automated Checks (Run & Verified)
+## Automated Checks Run & Observed in This Environment
 
-| Check | Command | Result |
-|-------|---------|--------|
-| Lint | `cargo clippy --all-targets --all-features --offline -- -D warnings` | **Passed** (0 warnings, 0 errors) |
-| Core Unit Tests + `proptest` | `cargo test -p zeno-core --lib --offline` | **Passed** (31 passed, 0 failed) |
-| Windows Backend Unit Tests | `cargo test -p zeno-win --lib --offline` | **Passed** (6 passed, 0 failed) |
-| Mock Middlebox Integration | `cargo test -p zeno-core --test mock_middlebox --offline` | **Passed** (1 passed, 0 failed) |
-| Release Build (`Zeno.exe`) | `cargo build --release -p zeno-app --bin zeno --offline` | **Passed** (`9,987,072` bytes) |
-| Release Build (`Zeno-Setup.exe`) | `cargo build --release -p zeno-app --bin zeno-setup --offline` | **Passed** (`9,052,672` bytes) |
-| Embedded Icon Extraction | `[System.Drawing.Icon]::ExtractAssociatedIcon(...)` | **Passed** (`32x32` icon extracted) |
+| Check | Command / Tool | Result |
+|-------|----------------|--------|
+| Format check | `cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check` | **Passed** (0 diffs) |
+| Lint | `cargo +stable-x86_64-pc-windows-gnu clippy --all-targets --all-features --offline -- -D warnings` | **Passed** (0 warnings, 0 errors) |
+| Workspace tests | `cargo +stable-x86_64-pc-windows-gnu test --workspace --offline` | **Passed** (`zeno-core` 38 passed, `mock_middlebox` 1 passed, `zeno-win` 12 passed; 51/51 total, 0 failed) |
+| Preview UI build | `cargo +stable-x86_64-pc-windows-gnu build -p zeno-app --features preview --offline` | **Passed** |
+| Single-instance ACL & IPC | `restricted_single_instance_mutex_excludes_and_releases_on_drop` & `named_pipe_ipc_signals_running_instance_to_show` (`crates/zeno-win/src/security.rs`) | **Passed** |
+| Resilient config defaults | `missing_or_invalid_close_to_tray_defaults_true` (`crates/zeno-core/src/config.rs`) | **Passed** |
+| Release build (`Zeno.exe`) | `cargo +stable-x86_64-pc-windows-gnu build --release --offline -p zeno-app --bin zeno` | **Passed** (`SHA256: 47BA9291E431332C832545A927C8CD2E8E2BA0C1456EB39D652BEF559F1DA648`) |
+| Release build (`Zeno-Setup.exe` & `Zeno-Setup-Offline.exe`) | `cargo +stable-x86_64-pc-windows-gnu build --release --offline -p zeno-app --bin zeno-setup` | **Passed** (`SHA256: 9DD367ADC7D8586B9B5A52BA0B2179BFF037477499538C0387A98F79AD79B7B6`) |
+| Embedded manifests (`RT_MANIFEST`) | `FindResourceW(1, RT_MANIFEST)` on built release binaries | **Passed** (`Zeno.exe` -> `requireAdministrator`; `Zeno-Setup.exe` -> `asInvoker`) |
 
-## Artifacts & SHA-256 (`v0.2.0`)
-- `Zeno.exe`: `6106BEC45CF2F0C6343687C2F0B647DE9D4E3EB59ED9C15B6382DC389605D1B4`
-- `Zeno-Setup.exe`: `6B6711AADC73708E9DEA17C53657296AB9B8714C9E10C243F69D0C8D8CCD392C`
-- `Zeno-Payload.zip`: `25D5013CBB57192F84CAABC256A350C6338FD3483FA606B429D95907E21ED4FB`
-
-## Not Verified in This Environment (Requires Clean Windows 10/11 VMs)
-- Live interactive VM acceptance matrix (Steps 1–12 in the prompt: Windows Search indexing screenshot, UAC prompt + decline flow, `explorer.exe` kill/restart tray recovery, multi-monitor 100%/150%/200% DPI drag, offline network disconnect + tampered payload UI test, and live `WinDivert64.sys` packet interception — Windows Defender on this host blocked `WinDivert64.sys` extraction).
-- `cargo audit` and `cargo deny` were not run offline in this environment.
+## Remaining Checks Requiring Clean Windows 10 & 11 VMs (Not Run Here)
+Clean Windows 10/11 VMs (`vmrun`, `VBoxManage`, `qemu`, Hyper-V) and interactive UAC desktop sessions are unavailable in this automated environment, so screenshots and manual GUI steps 1–9 below could not be executed here:
+1. Fresh Setup (`Launch Zeno` checked): window opens with tray icon present.
+2. Click `X` on window: hides to tray, one-time `"Zeno is still running in the tray."` notification appears, bypass continues working in browser; left-click tray icon toggles window back.
+3. Tray → **Quit**: `Zeno.exe` and `goodbyedpi.exe` exit cleanly and tray icon is removed.
+4. Launch from Desktop shortcut & Windows Search: single UAC prompt at launch, zero second UAC or relaunch on clicking power.
+5. Second launch while first is hidden in tray: existing window returns via admin-only named-pipe IPC with no duplicate process.
+6. Decline UAC prompt: Windows blocks startup cleanly with zero leftover process.
+7. Disable **Keep running in the system tray when I close the window** in Settings: `X` quits completely.
+8. Reboot with **Start with Windows** enabled: launches `--minimized` straight to tray with no UAC prompt.
+9. Kill `Zeno.exe` from Task Manager (plus `explorer.exe` restart test) and relaunch: no ghost tray icon or stale WinDivert driver.
+10. Local `cargo audit` and `cargo deny` were not run offline because those subcommands are not installed on this host (`CI` runs `cargo audit` on GitHub Actions).

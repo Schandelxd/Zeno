@@ -14,15 +14,16 @@ use zeno_win::driver::{
 use zeno_win::kill_stale_goodbyedpi;
 use zeno_win::setup::{WindowsSetupOps, install_atomic};
 use zeno_win::{
-    InstallRequest, browse_for_folder, free_disk_space_bytes, is_safe_install_path, is_user_admin,
-    is_windows_dark_theme, relaunch_elevated,
+    InstallRequest, browse_for_folder, close_legacy_unelevated_zeno, free_disk_space_bytes,
+    is_safe_install_path, is_user_admin, is_windows_dark_theme, launch_executable,
+    relaunch_elevated,
 };
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.4.0";
+const RELEASE_TAG: &str = "v0.4.1";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.4.0/Zeno.exe";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.4.1/Zeno.exe";
 const GOODBYEDPI_ZIP_URL: &str =
     "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.3rc3/goodbyedpi-0.2.3rc3-2.zip";
 const GOODBYEDPI_ZIP_SIZE: u64 = 1_084_060;
@@ -130,6 +131,7 @@ fn run_install_worker(
 ) -> Result<PathBuf, (i32, String)> {
     kill_stale_goodbyedpi();
     stop_windivert_service();
+    let _ = close_legacy_unelevated_zeno();
 
     on_progress("Preparing staging folder…", "", 10);
     let staging = setup_temp_dir().map_err(|e| (4, e.to_string()))?;
@@ -332,6 +334,12 @@ fn run_install_worker(
         };
         let cfg_path = cfg.data_dir().join("config.toml");
         let _ = cfg.save(&cfg_path);
+        log_setup(&format!(
+            "Saved config {} (close_to_tray={}, autostart={})",
+            cfg_path.display(),
+            cfg.close_to_tray,
+            cfg.autostart
+        ));
         exe
     } else {
         on_progress("Extracting Portable Zeno…", "", 85);
@@ -461,7 +469,7 @@ fn try_silent_mode() -> Option<i32> {
     match run_install_worker(params, cancel, |_, _, _| {}) {
         Ok(exe) => {
             if !nolaunch {
-                let _ = std::process::Command::new(exe).spawn();
+                let _ = launch_executable(&exe);
             }
             Some(0)
         }
@@ -658,7 +666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && a.get_launch_on_finish()
             {
                 let exe = PathBuf::from(a.get_target_path().to_string()).join("Zeno.exe");
-                let _ = std::process::Command::new(exe).spawn();
+                let _ = launch_executable(&exe);
             }
             let _ = slint::quit_event_loop();
         });

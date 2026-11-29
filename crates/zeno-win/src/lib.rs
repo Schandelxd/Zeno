@@ -24,11 +24,14 @@ pub use network::{
     check_dns_for_host, check_poisoned_ip, current_utc_iso, diagnose_site, probe_site_sidestep,
     probe_sites_https_parallel, windows_os_summary,
 };
-pub use security::{SingleInstanceGuard, is_safe_install_path, is_user_admin, relaunch_elevated};
+pub use security::{
+    SingleInstanceGuard, SingleInstanceIpcServer, close_legacy_unelevated_zeno,
+    is_safe_install_path, is_user_admin, relaunch_elevated, signal_existing_instance,
+};
 pub use setup::{InstallRequest, SetupOps, install_atomic, uninstall_atomic};
 pub use speedtest_http::run_https_speed_test;
 pub use tray::{TrayEvent, TrayHandle};
 pub use window::{
     browse_for_folder, drag_active_window, focus_existing_window, free_disk_space_bytes,
-    is_windows_dark_theme,
+    is_windows_dark_theme, launch_executable,
 };

@@ -27,7 +27,8 @@ Direct inspiration: [Cosmic-Infinity/Sidestep](https://github.com/Cosmic-Infinit
      - **Unreachable:** DNS failure/sinkhole or TCP unreachable → *"Unreachable: blocked by IP/DNS, Zeno can't fix this"*.
 
 4. **System Tray, On-Demand Speed Test & Step-by-Step Diagnostics:**  
-   - **Background Tray:** Closing Zeno keeps it running in the Windows system tray (configurable in Settings).
+   - **Background Tray:** Closing Zeno keeps it running in the Windows system tray (configurable in Settings). Left-click toggles the window; right-click offers Turn on/off, Open Zeno, and Quit. Launching Zeno a second time brings the existing window forward instead of opening a duplicate.
+   - **Elevate Once at Launch:** `Zeno.exe` embeds a `requireAdministrator` manifest so Windows prompts once on launch (no mid-session relaunch). Scheduled logon startup runs elevated without a prompt in Installed mode (`--minimized` straight to tray).
    - **Speed test:** Runs strictly on demand when you click **Run test** (`speed.cloudflare.com`).
    - **Logs → Run diagnostics:** Tests DNS → TCP → TLS → WinHTTP HTTPS step-by-step with bypass **OFF** and **ON**, and lets you **Copy** or **Export** a plain-text report with no secrets.
 
@@ -35,14 +36,14 @@ Direct inspiration: [Cosmic-Infinity/Sidestep](https://github.com/Cosmic-Infinit
 
 ## Install
 
-1. Download **`Zeno-Setup.exe`** from the [latest release](https://github.com/Schandelxd/Zeno/releases/latest) (single self-contained installer — works online or offline, supports both **Install** and **Portable** modes).
+1. Download **`Zeno-Setup.exe`** (or **`Zeno-Setup-Offline.exe`**) from the [latest release](https://github.com/Schandelxd/Zeno/releases/latest).
 2. Run `Zeno-Setup.exe`:
    - Accept the license and third-party notices (Apache-2.0 for GoodbyeDPI, LGPLv3 for WinDivert).
    - Choose **Install** (`C:\Program Files\Zeno`, Desktop + Start Menu shortcuts, optional Windows Firewall allow rule, Settings > Apps uninstall entry) or **Portable** (`Zeno-data/`).
-3. Launch Zeno and press the power button. Accept the UAC prompt once so `goodbyedpi.exe` can load WinDivert.
+3. Launch Zeno from the Desktop shortcut or Windows Search and accept the UAC prompt once so `goodbyedpi.exe` can load WinDivert.
 
 > [!IMPORTANT]
-> - Verify checksum anytime: `Get-FileHash Zeno-Setup.exe -Algorithm SHA256` against `Zeno-Setup.exe.sha256`.
+> - Windows SmartScreen may show a warning for unsigned builds; verify the hash before running (`Get-FileHash Zeno-Setup.exe -Algorithm SHA256` against `Zeno-Setup.exe.sha256`).
 > - To uninstall an installed copy: **Windows Settings → Apps → Installed apps → Zeno → Uninstall** (or `Zeno.exe --uninstall`).
 
 ---
@@ -77,4 +78,4 @@ cargo build --release --locked -p zeno-app --bin zeno
 
 - **100% On-Device:** No accounts, no telemetry, no analytics, no auto-update pings.
 - **Pinned Binaries & Allowlisted Flags:** `goodbyedpi.exe`, `WinDivert.dll`, and `WinDivert64.sys` are embedded and SHA-256 verified before install and launch; flags are built strictly from a typed allowlist without a shell.
-- **See:** [docs/bypass-audit.md](docs/bypass-audit.md), [SECURITY.md](SECURITY.md), [vendor/NOTICE.txt](vendor/NOTICE.txt), and [DEPENDENCIES.md](DEPENDENCIES.md).
+- **See:** [docs/audit-runtime.md](docs/audit-runtime.md), [docs/bypass-audit.md](docs/bypass-audit.md), [docs/qa.md](docs/qa.md), [SECURITY.md](SECURITY.md), [vendor/NOTICE.txt](vendor/NOTICE.txt), and [DEPENDENCIES.md](DEPENDENCIES.md).

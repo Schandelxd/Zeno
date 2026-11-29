@@ -3,6 +3,10 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/icons/zeno.ico");
     println!("cargo:rerun-if-changed=assets/icons/app.rc");
+    println!("cargo:rerun-if-changed=assets/icons/setup.rc");
+    println!("cargo:rerun-if-changed=assets/icons/icon_only.rc");
+    println!("cargo:rerun-if-changed=assets/icons/zeno.manifest");
+    println!("cargo:rerun-if-changed=assets/icons/setup.manifest");
     println!("cargo:rerun-if-env-changed=ZENO_EMBED_EXE");
     println!("cargo:rerun-if-changed=../../vendor/goodbyedpi.exe");
     println!("cargo:rerun-if-changed=../../vendor/WinDivert.dll");
@@ -45,11 +49,29 @@ fn main() {
         }
     }
 
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
+    let no_preview = std::env::var("CARGO_FEATURE_PREVIEW").is_err();
+
     #[cfg(all(windows, target_env = "gnu"))]
-    {
+    if is_release && no_preview {
+        for (rc_path, obj_name, bin_name) in [
+            ("assets/icons/app.rc", "zeno_res.o", "zeno"),
+            ("assets/icons/setup.rc", "setup_res.o", "zeno-setup"),
+        ] {
+            let obj = format!("{out_dir}/{obj_name}");
+            let status = std::process::Command::new("windres")
+                .args([rc_path, "-O", "coff", "-o", &obj])
+                .status();
+            if let Ok(s) = status
+                && s.success()
+            {
+                println!("cargo:rustc-link-arg-bin={bin_name}={obj}");
+            }
+        }
+    } else {
         let obj = format!("{out_dir}/zeno_icon.o");
         let status = std::process::Command::new("windres")
-            .args(["assets/icons/app.rc", "-O", "coff", "-o", &obj])
+            .args(["assets/icons/icon_only.rc", "-O", "coff", "-o", &obj])
             .status();
         if let Ok(s) = status
             && s.success()
@@ -59,29 +81,19 @@ fn main() {
     }
 
     #[cfg(all(windows, target_env = "msvc"))]
-    {
-        let mut res = winresource::WindowsResource::new();
-        res.set_icon("assets/icons/zeno.ico");
-        res.set_manifest(
-            r#"
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="urn:schemas-microsoft-com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
-      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
-    </windowsSettings>
-  </application>
-</assembly>
-"#,
-        );
-        if std::env::var("PROFILE").as_deref() == Ok("release")
-            && std::env::var("CARGO_FEATURE_PREVIEW").is_err()
-        {
-            res.compile().unwrap_or_else(|e| {
-                eprintln!("Warning: Failed to embed manifest: {e}");
-            });
+    if is_release && no_preview {
+        let mut res_app = winresource::WindowsResource::new();
+        res_app.set_icon("assets/icons/zeno.ico");
+        res_app.set_manifest_file("assets/icons/zeno.manifest");
+        if let Err(e) = res_app.compile_for("zeno") {
+            eprintln!("Warning: Failed to embed zeno manifest/icon: {e}");
+        }
+
+        let mut res_setup = winresource::WindowsResource::new();
+        res_setup.set_icon("assets/icons/zeno.ico");
+        res_setup.set_manifest_file("assets/icons/setup.manifest");
+        if let Err(e) = res_setup.compile_for("zeno-setup") {
+            eprintln!("Warning: Failed to embed zeno-setup manifest/icon: {e}");
         }
     }
 }

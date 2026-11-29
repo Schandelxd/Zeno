@@ -39,11 +39,52 @@ pub fn is_windows_dark_theme() -> bool {
     false
 }
 
+/// Launch an executable via ShellExecuteW ("open"), honoring its embedded manifest (such as UAC).
+#[cfg(windows)]
+pub fn launch_executable(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let exe: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir: Option<Vec<u16>> = path.parent().map(|p| {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    });
+    let dir_ptr = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+
+    // SAFETY: All strings are null-terminated UTF-16 buffers.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            exe.as_ptr(),
+            std::ptr::null(),
+            dir_ptr,
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    rc > 32
+}
+
+#[cfg(not(windows))]
+pub fn launch_executable(_path: &std::path::Path) -> bool {
+    false
+}
+
 /// Find an existing Zeno window by title and bring it to the foreground.
 #[cfg(windows)]
 pub fn focus_existing_window(title: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, FindWindowW, IsIconic, SW_RESTORE,
+        SW_SHOW, SetForegroundWindow, ShowWindow,
     };
 
     let wide_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -53,7 +94,13 @@ pub fn focus_existing_window(title: &str) -> bool {
         if hwnd.is_null() {
             return false;
         }
-        ShowWindow(hwnd, SW_RESTORE);
+        AllowSetForegroundWindow(ASFW_ANY);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         true
     }

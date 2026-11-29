@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.1 (2026-11-29) — Runtime Fix (Elevate Once & Close to Tray)
+- **Elevate once at launch:** Embedded `requireAdministrator` manifest directly in `Zeno.exe` (keeping `Zeno-Setup.exe` `asInvoker`) and removed on-demand self-elevation/relaunch that raced with `SingleInstanceGuard` and exited both processes.
+- **Close to tray:** Replaced `app.run()` with `slint::run_event_loop_until_quit()` after registering the tray icon synchronously, fixed `--minimized` / `start_minimized` startup visibility, paused hidden UI redraws, survived `TaskbarCreated` without duplicate icons, added stale-icon cleanup on startup, added left-click show/hide toggle, added one-time `"Zeno is still running in the tray."` notification with Settings toggle, and synced Settings autostart edits with Task Scheduler.
+- **Single-instance ACL & IPC:** Added restrictive DACL (`SYSTEM` + `Administrators`) on `Local\ZenoSingleInstanceMutex` and `\\.\pipe\ZenoSingleInstanceIpc` so a second launch brings the running (including tray-hidden) window forward, plus startup cleanup of lingering non-elevated `Zeno.exe` processes and persistent `%LOCALAPPDATA%\Zeno\app.log` tracing.
+- **Release assets:** Publishes `Zeno-Setup.exe`, `Zeno-Setup-Offline.exe`, and their `.sha256` checksums.
+
 ## v0.4.0 (2026-11-29) — Sidestep-Aligned Rebuild & Clean Release
 - **Upgraded GoodbyeDPI engine & WinDivert to `v0.2.3rc3-2` (`x86_64`)** (exact binary set used by Sidestep, with WinDivert 2.2 and native `-q` QUIC blocking — eliminating the WinDivert 1.4/2.x conflict and Windows Security block on `0.2.2`).
 - **Self-contained embedding inside both `Zeno.exe` and `Zeno-Setup.exe`:** `Zeno.exe` now embeds `goodbyedpi.exe`, `WinDivert.dll`, `WinDivert64.sys`, and notices directly and auto-repairs `vendor/` on launch; `Zeno-Setup.exe` embeds `Zeno.exe` directly for seamless online & offline installation.

@@ -31,6 +31,14 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_bool_default_true<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = toml::Value::deserialize(deserializer)?;
+    Ok(val.as_bool().unwrap_or(true))
+}
+
 fn default_speed_host() -> String {
     DEFAULT_SPEED_TEST_HOST.to_owned()
 }
@@ -47,8 +55,15 @@ pub struct ZenoConfig {
     #[serde(default)]
     pub auto_enable_on_launch: bool,
     pub start_minimized: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_default_true"
+    )]
     pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub show_tray_notice: bool,
+    #[serde(default)]
+    pub tray_notice_shown: bool,
     pub theme: Theme,
     pub install_mode: InstallMode,
     #[serde(default = "default_speed_host")]
@@ -72,6 +87,8 @@ impl Default for ZenoConfig {
             auto_enable_on_launch: false,
             start_minimized: false,
             close_to_tray: true,
+            show_tray_notice: true,
+            tray_notice_shown: false,
             theme: Theme::System,
             install_mode: InstallMode::Portable,
             speed_test_host: DEFAULT_SPEED_TEST_HOST.to_owned(),
@@ -327,6 +344,31 @@ mod tests {
         let loaded = ZenoConfig::load(&path).expect("load missing");
         assert_eq!(loaded, ZenoConfig::default());
         assert!(path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_or_invalid_close_to_tray_defaults_true() {
+        let dir = std::env::temp_dir().join("zeno_cfg_tray_default_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let mut base = toml::to_string_pretty(&ZenoConfig::default()).unwrap();
+        base = base.replace("close_to_tray = true", "close_to_tray = \"invalid\"");
+        fs::write(&path, &base).unwrap();
+        let loaded_invalid = ZenoConfig::load(&path).expect("load invalid close_to_tray");
+        assert!(loaded_invalid.close_to_tray);
+
+        let missing_line: String = base
+            .lines()
+            .filter(|l| !l.starts_with("close_to_tray"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, missing_line).unwrap();
+        let loaded_missing = ZenoConfig::load(&path).expect("load missing close_to_tray");
+        assert!(loaded_missing.close_to_tray);
 
         let _ = fs::remove_dir_all(&dir);
     }
