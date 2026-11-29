@@ -3,30 +3,35 @@
 mod mock_backend;
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use std::cell::RefCell;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::cell::{Cell, RefCell};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zeno_core::backend::DesyncBackend;
 use zeno_core::config::{InstallMode, Theme as CfgTheme, ZenoConfig, validate_hostname};
-use zeno_core::health::{HealthCheckResult, HealthStatus, build_probe_client_hello};
+use zeno_core::health::{
+    DiagnosticsReport, DnsCheckStatus, HealthCheckResult, HealthStatus, SiteDiagnostic,
+    SiteDiagnosticComparison, StepOutcome, compute_verdict,
+};
 use zeno_core::logs::LogBuffer;
 use zeno_core::speedtest::{SpeedTestResult, format_mbps};
 use zeno_core::state::{AppState, StateManager};
-use zeno_core::strategy::{DecoyMethod, Strategy};
+use zeno_core::strategy::{BypassPreset, DecoyMethod, Strategy, format_active_flags};
 use zeno_win::driver::stop_windivert_service;
 use zeno_win::setup::{WindowsSetupOps, install_atomic, uninstall_atomic};
 use zeno_win::{
-    InstallRequest, SingleInstanceGuard, TrayEvent, TrayHandle, WinDivertBackend,
-    drag_active_window, focus_existing_window, is_user_admin, is_windows_dark_theme,
-    relaunch_elevated, run_https_speed_test,
+    GoodbyeDpiBackend, InstallRequest, SingleInstanceGuard, TrayEvent, TrayHandle, current_utc_iso,
+    diagnose_site, drag_active_window, focus_existing_window, is_user_admin, is_windows_dark_theme,
+    kill_stale_goodbyedpi, probe_sites_https_parallel, relaunch_elevated, run_https_speed_test,
+    windows_os_summary,
 };
 
 slint::include_modules!();
+
+const APP_VERSION: &str = "0.3.0";
 
 fn installed_config_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -70,7 +75,7 @@ fn create_backend() -> Box<dyn DesyncBackend> {
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("vendor")))
             .unwrap_or_else(|| PathBuf::from("vendor"));
-        Box::new(WinDivertBackend::new(vendor_dir))
+        Box::new(GoodbyeDpiBackend::new(vendor_dir))
     }
 }
 
@@ -84,7 +89,7 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
         AppState::Starting => (
             "starting",
             "Starting…".to_owned(),
-            "Starting the bypass".to_owned(),
+            "Starting GoodbyeDPI".to_owned(),
         ),
         AppState::On => (
             "on",
@@ -96,21 +101,26 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
         AppState::Blocked => (
             "blocked",
             "Some sites still blocked".to_owned(),
-            "Open Advanced to change the strategy".to_owned(),
+            mgr.warning.clone().unwrap_or_else(|| {
+                "Run diagnostics in Logs or adjust Advanced settings".to_owned()
+            }),
         ),
         AppState::Searching => {
             let ttl_sub = match mgr.ttl_search.state() {
                 zeno_core::ttl_search::TtlSearchState::Searching { ttl } => {
                     format!("Testing TTL {ttl} of 12…")
                 }
-                _ => "Testing TTL 1 to 12…".to_owned(),
+                zeno_core::ttl_search::TtlSearchState::SearchingAlt { index, total } => {
+                    format!("Testing alternative mode {index} of {total}…")
+                }
+                _ => "Finding a working preset…".to_owned(),
             };
             ("tuning", "Finding the best settings…".to_owned(), ttl_sub)
         }
         AppState::Unreachable => (
             "unreachable",
             "Unreachable".to_owned(),
-            "This site is blocked by IP and can’t be fixed here".to_owned(),
+            "Unreachable: blocked by IP/DNS, Zeno can't fix this".to_owned(),
         ),
         AppState::Error(msg) => ("blocked", "Error".to_owned(), msg.clone()),
     };
@@ -147,85 +157,79 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
         .collect();
     app.set_logs(ModelRc::new(VecModel::from(log_rows)));
 
-    match mgr.strategy.decoy_method {
-        DecoyMethod::WrongChecksum => {
-            app.set_ttl_label(SharedString::from("Auto (checksum)"));
-            app.set_fake_label(SharedString::from("Bad checksum"));
+    match mgr.strategy.preset {
+        BypassPreset::Standard => match mgr.strategy.decoy_method {
+            DecoyMethod::WrongChecksum => {
+                app.set_ttl_label(SharedString::from("Auto (checksum)"));
+                app.set_fake_label(SharedString::from("Bad checksum"));
+                app.set_manual_ttl(0);
+            }
+            DecoyMethod::LowTtl(ttl) => {
+                app.set_ttl_label(SharedString::from(format!("TTL {ttl}")));
+                app.set_fake_label(SharedString::from(format!("Bad checksum + TTL {ttl}")));
+                app.set_manual_ttl(i32::from(ttl));
+            }
+        },
+        BypassPreset::WrongSeq => {
+            app.set_ttl_label(SharedString::from("Alt (wrong seq)"));
+            app.set_fake_label(SharedString::from("Wrong TCP seq"));
         }
-        DecoyMethod::LowTtl(ttl) => {
-            app.set_ttl_label(SharedString::from(format!("Auto (found: {ttl})")));
+        BypassPreset::Mode5 => {
+            app.set_ttl_label(SharedString::from("Auto TTL (-5)"));
+            app.set_fake_label(SharedString::from("GoodbyeDPI -5"));
+        }
+        BypassPreset::Mode6 => {
+            app.set_ttl_label(SharedString::from("Wrong seq (-6)"));
+            app.set_fake_label(SharedString::from("GoodbyeDPI -6"));
+        }
+        BypassPreset::PassiveLowTtl(ttl) => {
+            app.set_ttl_label(SharedString::from(format!("Passive TTL {ttl}")));
             app.set_fake_label(SharedString::from(format!("Low TTL ({ttl})")));
         }
+        BypassPreset::Mode1 => {
+            app.set_ttl_label(SharedString::from("Legacy (-1)"));
+            app.set_fake_label(SharedString::from("GoodbyeDPI -1"));
+        }
     }
+    app.set_active_flags(SharedString::from(format_active_flags(&mgr.strategy)));
+    app.set_block_quic(mgr.strategy.block_quic);
+    app.set_use_public_dns(mgr.strategy.use_public_dns);
 }
 
-fn probe_site(site: &str, timeout: Duration) -> HealthCheckResult {
+fn probe_sites_real(sites: &[String], timeout: Duration) -> Vec<HealthCheckResult> {
     if cfg!(feature = "preview") {
-        return HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Passed,
-            latency_ms: Some(18),
-        };
+        return sites
+            .iter()
+            .map(|s| HealthCheckResult {
+                site: s.clone(),
+                status: HealthStatus::Passed,
+                latency_ms: Some(18),
+            })
+            .collect();
     }
-
-    let addr_str = format!("{site}:443");
-    let Ok(mut addrs) = addr_str.to_socket_addrs() else {
-        return HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Unreachable,
-            latency_ms: None,
-        };
-    };
-
-    let Some(addr) = addrs.next() else {
-        return HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Unreachable,
-            latency_ms: None,
-        };
-    };
-
-    let start = Instant::now();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Unreachable,
-            latency_ms: None,
-        };
-    };
-
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let hello = build_probe_client_hello(site);
-    if stream.write_all(&hello).is_err() {
-        return HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Blocked,
-            latency_ms: None,
-        };
-    }
-
-    let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Passed,
-            latency_ms: Some(start.elapsed().as_millis() as u64),
-        },
-        _ => HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Blocked,
-            latency_ms: None,
-        },
-    }
+    probe_sites_https_parallel(sites, timeout)
 }
 
-fn probe_sites_parallel(sites: &[String], timeout: Duration) -> Vec<HealthCheckResult> {
+fn diagnose_sites_batch(sites: &[String], timeout: Duration) -> Vec<SiteDiagnostic> {
+    if cfg!(feature = "preview") {
+        return sites
+            .iter()
+            .map(|s| SiteDiagnostic {
+                site: s.clone(),
+                dns: DnsCheckStatus::Ok(vec!["93.184.216.34".into()]),
+                tcp_connect: StepOutcome::Passed("14 ms".into()),
+                tls_handshake: StepOutcome::Passed("Schannel cert verified".into()),
+                http_status: Some(200),
+                http_detail: "Preview mock".into(),
+                latency_ms: Some(32),
+            })
+            .collect();
+    }
     let handles: Vec<_> = sites
         .iter()
         .map(|s| {
             let site = s.clone();
-            std::thread::spawn(move || probe_site(&site, timeout))
+            std::thread::spawn(move || diagnose_site(&site, timeout))
         })
         .collect();
     handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -240,9 +244,15 @@ fn apply_theme(app: &App, idx: i32) {
     app.global::<Theme>().set_dark_mode(dark);
 }
 
+enum DiagMsg {
+    OffDone(Vec<SiteDiagnostic>),
+    OnDone(Vec<SiteDiagnostic>),
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Handle --uninstall CLI flag before UI startup
     if std::env::args().any(|a| a == "--uninstall") {
+        kill_stale_goodbyedpi();
         let exe = std::env::current_exe()?;
         if let Some(dir) = exe.parent() {
             let mut ops = WindowsSetupOps;
@@ -265,8 +275,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Clean any orphaned driver service from an earlier crash
+    // Clean any orphaned GoodbyeDPI process or WinDivert driver service from an earlier crash
     if !cfg!(feature = "preview") {
+        kill_stale_goodbyedpi();
         stop_windivert_service();
     }
 
@@ -285,6 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
 
     let logs_rc = Rc::new(RefCell::new(LogBuffer::default()));
+    let last_diag_report: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let state_mgr = Rc::new(RefCell::new(StateManager::new(
         cfg.strategy.clone(),
         cfg.sites.clone(),
@@ -296,6 +308,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let speed_running = Arc::new(AtomicBool::new(false));
 
     let app = App::new()?;
+    app.set_version_text(SharedString::from(APP_VERSION));
     if first_run {
         app.set_current_page(SharedString::from("firstrun"));
     } else if start_minimized_arg || cfg.start_minimized {
@@ -310,6 +323,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_close_to_tray(cfg.close_to_tray);
     app.set_speed_host(SharedString::from(&cfg.speed_test_host));
     app.set_max_payload(cfg.strategy.max_payload);
+    app.set_block_quic(cfg.strategy.block_quic);
+    app.set_use_public_dns(cfg.strategy.use_public_dns);
     app.set_strategy_mode_idx(if cfg.strategy_auto { 0 } else { 1 });
 
     let app_idx = match cfg.theme {
@@ -337,7 +352,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     sync_ui(&app, &state_mgr.borrow(), &logs_rc.borrow());
 
-    // Verify WinDivert driver files at launch (non-preview)
+    // Verify GoodbyeDPI + WinDivert binaries at launch (non-preview)
     if !cfg!(feature = "preview") {
         let vendor_dir = std::env::current_exe()
             .ok()
@@ -414,10 +429,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // System tray integration (updates tray icon only when running state changes)
+    // System tray integration
     let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayEvent>();
     let tray_handle = Rc::new(TrayHandle::spawn(tray_tx));
-    let last_tray_active = Rc::new(std::cell::Cell::new(None::<bool>));
+    let last_tray_active = Rc::new(Cell::new(None::<bool>));
     let tray_timer = slint::Timer::default();
     {
         let app_weak = app.as_weak();
@@ -456,6 +471,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let diag_running = Rc::new(Cell::new(false));
+
     // Shared non-blocking health-check result channel
     let health_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<Vec<HealthCheckResult>>>>> =
         Rc::new(RefCell::new(None));
@@ -466,10 +483,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let be = Rc::clone(&backend);
         let logs = Rc::clone(&logs_rc);
         let h_rx = Rc::clone(&health_rx);
+        let d_run = Rc::clone(&diag_running);
         health_poll_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(80),
             move || {
+                if d_run.get() {
+                    return;
+                }
                 let finished = if let Some(ref rx) = *h_rx.borrow() {
                     rx.try_recv().ok()
                 } else {
@@ -486,9 +507,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut mgr_b = mgr.borrow_mut();
                     let mut logs_b = logs.borrow_mut();
                     for r in &results {
-                        logs_b.push(format!("{} {:?}", r.site, r.status));
+                        let lat = r
+                            .latency_ms
+                            .map(|ms| format!(" ({ms} ms)"))
+                            .unwrap_or_default();
+                        logs_b.push(format!("{} {:?}{lat}", r.site, r.status));
                     }
                     if let Some(new_strat) = mgr_b.on_health_results(&results) {
+                        logs_b.push(format!(
+                            "Auto-tune restarting GoodbyeDPI: {}",
+                            format_active_flags(&new_strat)
+                        ));
                         let _ = be.borrow_mut().apply(&new_strat);
                     }
                     sync_ui(&app, &mgr_b, &logs_b);
@@ -507,7 +536,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Toggle bypass (non-blocking: starts driver and probes sites on a background thread)
+    // Toggle bypass (non-blocking: starts GoodbyeDPI + QUIC drop and probes sites via real HTTPS)
     {
         let app_weak = app.as_weak();
         let mgr = Rc::clone(&state_mgr);
@@ -540,7 +569,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ => {
                             mgr_b.on_error(
-                                "Administrator permission is required for the WinDivert driver.",
+                                "Administrator permission is required for GoodbyeDPI & WinDivert.",
                             );
                             logs_b.push("Elevation declined by user");
                             sync_ui(&app, &mgr_b, &logs_b);
@@ -549,7 +578,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 mgr_b.start();
-                logs_b.push("Bypass starting");
+                logs_b.push(format!(
+                    "Starting GoodbyeDPI ({}, QUIC block={})",
+                    format_active_flags(&mgr_b.strategy),
+                    if mgr_b.strategy.block_quic {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ));
                 sync_ui(&app, &mgr_b, &logs_b);
                 match be_b.start(&mgr_b.strategy) {
                     Ok(()) => {
@@ -560,7 +597,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let (tx, rx) = std::sync::mpsc::channel();
                         *h_rx.borrow_mut() = Some(rx);
                         std::thread::spawn(move || {
-                            let results = probe_sites_parallel(&sites, Duration::from_secs(2));
+                            // Brief settling delay so GoodbyeDPI & WinDivert finish opening filters
+                            std::thread::sleep(Duration::from_millis(250));
+                            let results = probe_sites_real(&sites, Duration::from_secs(4));
                             let _ = tx.send(results);
                         });
                     }
@@ -605,10 +644,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let app_w = app.as_weak();
             let cancel_c = Arc::clone(&cancel_flag);
             let run_c = Arc::clone(&running_flag);
-            let cfg_clone = Rc::clone(&cfg_rc);
 
             if cfg!(feature = "preview") {
-                // In preview mode, show sample results safely without network I/O
                 let res = SpeedTestResult {
                     down_mbps: 48.2,
                     up_mbps: 12.1,
@@ -664,7 +701,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             });
-            let _ = cfg_clone;
         });
     }
 
@@ -767,6 +803,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cfg_rc = Rc::clone(&config_rc);
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
+        let logs = Rc::clone(&logs_rc);
         app.on_strategy_changed(move || {
             let Some(app) = app_weak.upgrade() else {
                 return;
@@ -774,11 +811,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut cfg_b = cfg_rc.borrow_mut();
             cfg_b.strategy_auto = app.get_strategy_mode_idx() == 0;
             cfg_b.strategy.max_payload = app.get_max_payload();
+            cfg_b.strategy.block_quic = app.get_block_quic();
+            cfg_b.strategy.use_public_dns = app.get_use_public_dns();
+            if !cfg_b.strategy_auto {
+                cfg_b.strategy.preset = BypassPreset::Standard;
+                let ttl_val = app.get_manual_ttl();
+                cfg_b.strategy.decoy_method = if ttl_val <= 0 {
+                    DecoyMethod::WrongChecksum
+                } else {
+                    DecoyMethod::LowTtl((ttl_val as u8).clamp(1, 12))
+                };
+            }
             let _ = cfg_b.save(&config_path(&cfg_b));
             mgr.borrow_mut().strategy = cfg_b.strategy.clone();
             if be.borrow().is_running() {
                 let _ = be.borrow_mut().apply(&cfg_b.strategy);
+                logs.borrow_mut().push(format!(
+                    "Restarted GoodbyeDPI: {}",
+                    format_active_flags(&cfg_b.strategy)
+                ));
             }
+            sync_ui(&app, &mgr.borrow(), &logs.borrow());
         });
     }
     {
@@ -797,6 +850,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = cfg_b.save(&config_path(&cfg_b));
             app.set_strategy_mode_idx(0);
             app.set_max_payload(true);
+            app.set_block_quic(true);
+            app.set_use_public_dns(false);
+            app.set_manual_ttl(0);
             mgr.borrow_mut().strategy = cfg_b.strategy.clone();
             if be.borrow().is_running() {
                 let _ = be.borrow_mut().apply(&cfg_b.strategy);
@@ -806,17 +862,217 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Logs copy & export
+    // Run diagnostics (Logs screen): step-by-step DNS -> TCP -> TLS -> HTTP with bypass OFF and ON
+    let diag_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<DiagMsg>>>> =
+        Rc::new(RefCell::new(None));
+    let diag_was_running = Rc::new(Cell::new(false));
+    let diag_off_results: Rc<RefCell<Option<Vec<SiteDiagnostic>>>> = Rc::new(RefCell::new(None));
+    let diag_poll_timer = slint::Timer::default();
     {
         let app_weak = app.as_weak();
+        let mgr = Rc::clone(&state_mgr);
+        let be = Rc::clone(&backend);
         let logs = Rc::clone(&logs_rc);
+        let d_rx = Rc::clone(&diag_rx);
+        let d_run = Rc::clone(&diag_running);
+        let d_was = Rc::clone(&diag_was_running);
+        let d_off = Rc::clone(&diag_off_results);
+        let d_rep = Rc::clone(&last_diag_report);
+
+        diag_poll_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(100),
+            move || {
+                let msg = if let Some(ref rx) = *d_rx.borrow() {
+                    rx.try_recv().ok()
+                } else {
+                    None
+                };
+                let Some(msg) = msg else { return };
+                let Some(app) = app_weak.upgrade() else {
+                    d_run.set(false);
+                    return;
+                };
+
+                match msg {
+                    DiagMsg::OffDone(off_res) => {
+                        *d_off.borrow_mut() = Some(off_res);
+                        let strat = mgr.borrow().strategy.clone();
+                        let sites: Vec<String> = mgr
+                            .borrow()
+                            .health
+                            .sites
+                            .iter()
+                            .map(|s| s.site.clone())
+                            .collect();
+
+                        if !cfg!(feature = "preview") && !is_user_admin() {
+                            // Cannot start GoodbyeDPI without elevation; synthesize skipped ON entries
+                            let skipped: Vec<SiteDiagnostic> = sites
+                                .iter()
+                                .map(|s| SiteDiagnostic {
+                                    site: s.clone(),
+                                    dns: DnsCheckStatus::Failed(
+                                        "Skipped (Administrator required)".into(),
+                                    ),
+                                    tcp_connect: StepOutcome::Skipped("Elevation required".into()),
+                                    tls_handshake: StepOutcome::Skipped(
+                                        "Elevation required".into(),
+                                    ),
+                                    http_status: None,
+                                    http_detail: "Run Zeno as Administrator to test bypass ON"
+                                        .into(),
+                                    latency_ms: None,
+                                })
+                                .collect();
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            *d_rx.borrow_mut() = Some(rx);
+                            let _ = tx.send(DiagMsg::OnDone(skipped));
+                            return;
+                        }
+
+                        if let Err(e) = be.borrow_mut().start(&strat) {
+                            logs.borrow_mut()
+                                .push(format!("Diagnostics failed to start bypass: {e}"));
+                            d_run.set(false);
+                            app.set_diagnostics_running(false);
+                            *d_rx.borrow_mut() = None;
+                            sync_ui(&app, &mgr.borrow(), &logs.borrow());
+                            return;
+                        }
+
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        *d_rx.borrow_mut() = Some(rx);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(350));
+                            let on_res = diagnose_sites_batch(&sites, Duration::from_secs(4));
+                            let _ = tx.send(DiagMsg::OnDone(on_res));
+                        });
+                    }
+                    DiagMsg::OnDone(on_res) => {
+                        *d_rx.borrow_mut() = None;
+                        if !d_was.get() {
+                            let _ = be.borrow_mut().stop();
+                        }
+                        d_run.set(false);
+                        app.set_diagnostics_running(false);
+
+                        let off_res = d_off.borrow_mut().take().unwrap_or_default();
+                        let mut comparisons = Vec::new();
+                        for on in on_res {
+                            if let Some(off) = off_res.iter().find(|o| o.site == on.site) {
+                                let verdict = compute_verdict(off, &on);
+                                comparisons.push(SiteDiagnosticComparison {
+                                    site: on.site.clone(),
+                                    off: off.clone(),
+                                    on,
+                                    verdict,
+                                });
+                            }
+                        }
+
+                        let strat = mgr.borrow().strategy.clone();
+                        let report = DiagnosticsReport {
+                            timestamp_utc: current_utc_iso(),
+                            zeno_version: APP_VERSION.to_owned(),
+                            os_version: windows_os_summary(),
+                            active_flags: format_active_flags(&strat),
+                            quic_blocked: strat.block_quic,
+                            public_dns_enabled: strat.use_public_dns,
+                            sites: comparisons,
+                        };
+                        let plain = report.format_plain_text();
+                        *d_rep.borrow_mut() = Some(plain.clone());
+
+                        {
+                            let mut logs_b = logs.borrow_mut();
+                            logs_b.push(format!(
+                                "Diagnostics finished (flags: {}, QUIC block: {})",
+                                report.active_flags, report.quic_blocked
+                            ));
+                            for line in plain.lines().filter(|l| !l.trim().is_empty()) {
+                                logs_b.push(line.to_owned());
+                            }
+                        }
+                        app.set_log_feedback(SharedString::from(
+                            "Diagnostics complete — use Copy or Export to share report",
+                        ));
+                        sync_ui(&app, &mgr.borrow(), &logs.borrow());
+                    }
+                }
+            },
+        );
+    }
+
+    {
+        let app_weak = app.as_weak();
+        let mgr = Rc::clone(&state_mgr);
+        let be = Rc::clone(&backend);
+        let logs = Rc::clone(&logs_rc);
+        let d_rx = Rc::clone(&diag_rx);
+        let d_run = Rc::clone(&diag_running);
+        let d_was = Rc::clone(&diag_was_running);
+        app.on_run_diagnostics(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            if d_run.get() {
+                return;
+            }
+            d_run.set(true);
+            app.set_diagnostics_running(true);
+            app.set_log_feedback(SharedString::from(
+                "Running step-by-step diagnostics (bypass off -> bypass on)…",
+            ));
+
+            let was_running = be.borrow().is_running();
+            d_was.set(was_running);
+            if was_running {
+                let _ = be.borrow_mut().stop();
+            }
+
+            logs.borrow_mut().push("Running diagnostics…");
+            sync_ui(&app, &mgr.borrow(), &logs.borrow());
+
+            let sites: Vec<String> = mgr
+                .borrow()
+                .health
+                .sites
+                .iter()
+                .map(|s| s.site.clone())
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            *d_rx.borrow_mut() = Some(rx);
+            std::thread::spawn(move || {
+                let off_res = diagnose_sites_batch(&sites, Duration::from_secs(4));
+                let _ = tx.send(DiagMsg::OffDone(off_res));
+            });
+        });
+    }
+
+    // Logs copy & export (includes full DiagnosticsReport when available)
+    let build_export_text = {
+        let logs = Rc::clone(&logs_rc);
+        let d_rep = Rc::clone(&last_diag_report);
+        move || -> String {
+            if let Some(ref rep) = *d_rep.borrow() {
+                format!("{rep}\n\n--- Event Log ---\n{}", logs.borrow().format_all())
+            } else {
+                logs.borrow().format_all()
+            }
+        }
+    };
+
+    {
+        let app_weak = app.as_weak();
         let cfg_rc = Rc::clone(&config_rc);
+        let get_text = build_export_text.clone();
         app.on_export_logs(move || {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
             let export_path = cfg_rc.borrow().data_dir().join("zeno-logs.txt");
-            match std::fs::write(&export_path, logs.borrow().format_all()) {
+            match std::fs::write(&export_path, get_text()) {
                 Ok(()) => app.set_log_feedback(SharedString::from(format!(
                     "Exported to {}",
                     export_path.display()
@@ -827,12 +1083,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     {
         let app_weak = app.as_weak();
-        let logs = Rc::clone(&logs_rc);
+        let get_text = build_export_text;
         app.on_copy_logs(move || {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            let text = logs.borrow().format_all();
+            let text = get_text();
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -847,7 +1103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         child.wait()
                     });
             }
-            app.set_log_feedback(SharedString::from("Copied to clipboard"));
+            app.set_log_feedback(SharedString::from("Copied report to clipboard"));
         });
     }
 
@@ -881,18 +1137,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     create_desktop_shortcut: true,
                     create_shortcut: app.get_create_shortcut(),
                     enable_autostart: app.get_enable_autostart(),
-                    version: "0.1.0".to_owned(),
+                    version: APP_VERSION.to_owned(),
                 };
                 let mut ops = WindowsSetupOps;
                 match install_atomic(&mut ops, &req) {
                     Ok(installed_exe) => {
-                        // Copy optional vendor/ files next to the setup exe into the install folder
                         if let Some(src_dir) = exe.parent() {
                             let src_vendor = src_dir.join("vendor");
                             let dst_vendor = target.join("vendor");
                             if src_vendor.exists() {
                                 let _ = std::fs::create_dir_all(&dst_vendor);
-                                for f in ["WinDivert.dll", "WinDivert64.sys"] {
+                                for f in [
+                                    "goodbyedpi.exe",
+                                    "WinDivert.dll",
+                                    "WinDivert64.sys",
+                                    "LICENSE-GoodbyeDPI.txt",
+                                    "LICENSE-WinDivert.txt",
+                                    "NOTICE.txt",
+                                ] {
                                     let sf = src_vendor.join(f);
                                     if sf.exists() {
                                         let _ = std::fs::copy(&sf, dst_vendor.join(f));
@@ -908,7 +1170,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cfg_b.autostart = app.get_enable_autostart();
                         let _ = cfg_b.save(&config_path(&cfg_b));
 
-                        // Launch the newly installed Zeno.exe and exit the setup instance
                         if installed_exe != exe && !cfg!(feature = "preview") {
                             let _ = std::process::Command::new(&installed_exe).spawn();
                             let _ = slint::quit_event_loop();
@@ -940,7 +1201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // TTL search background stepper (drives TTL 1..12 when StateManager enters Searching)
+    // Auto-tune preset ladder stepper (restarts GoodbyeDPI with next preset until real HTTPS passes)
     let ttl_timer = slint::Timer::default();
     let ttl_probe_busy = Rc::new(AtomicBool::new(false));
     let ttl_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<Vec<HealthCheckResult>>>>> =
@@ -952,6 +1213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let logs = Rc::clone(&logs_rc);
         let busy = Rc::clone(&ttl_probe_busy);
         let rx_cell = Rc::clone(&ttl_rx);
+        let d_run = Rc::clone(&diag_running);
         ttl_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(150),
@@ -959,13 +1221,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(app) = app_weak.upgrade() else {
                     return;
                 };
-                if !be.borrow().is_running() {
+                if d_run.get() || !be.borrow().is_running() {
                     busy.store(false, Ordering::SeqCst);
                     *rx_cell.borrow_mut() = None;
                     return;
                 }
 
-                // Check if an active probe thread finished
                 let finished_results = if let Some(ref rx) = *rx_cell.borrow() {
                     rx.try_recv().ok()
                 } else {
@@ -981,22 +1242,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = be.borrow_mut().apply(&next_strat);
                     }
                     let msg = match mgr_b.state {
-                        AppState::On => {
-                            if let Some(ref w) = mgr_b.warning {
-                                w.clone()
-                            } else {
-                                format!("TTL search succeeded: {:?}", mgr_b.strategy.decoy_method)
-                            }
-                        }
-                        AppState::Searching => format!("TTL probe -> {:?}, trying next", overall),
-                        _ => format!("State -> {:?}", mgr_b.state),
+                        AppState::On => format!(
+                            "Auto-tune succeeded: {}",
+                            format_active_flags(&mgr_b.strategy)
+                        ),
+                        AppState::Searching => format!(
+                            "Preset probe -> {:?}; trying {}",
+                            overall,
+                            format_active_flags(&mgr_b.strategy)
+                        ),
+                        _ => mgr_b
+                            .warning
+                            .clone()
+                            .unwrap_or_else(|| format!("State -> {:?}", mgr_b.state)),
                     };
                     logs.borrow_mut().push(msg);
                     sync_ui(&app, &mgr_b, &logs.borrow());
                     return;
                 }
 
-                // Start next probe if Searching and not busy
                 if mgr.borrow().state == AppState::Searching && !busy.swap(true, Ordering::SeqCst) {
                     let sites: Vec<String> = mgr
                         .borrow()
@@ -1008,7 +1272,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let (tx, rx) = std::sync::mpsc::channel::<Vec<HealthCheckResult>>();
                     *rx_cell.borrow_mut() = Some(rx);
                     std::thread::spawn(move || {
-                        let res = probe_sites_parallel(&sites, Duration::from_secs(2));
+                        // Allow restarted goodbyedpi.exe time to initialize WinDivert
+                        std::thread::sleep(Duration::from_millis(350));
+                        let res = probe_sites_real(&sites, Duration::from_secs(4));
                         let _ = tx.send(res);
                     });
                 }
@@ -1016,15 +1282,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Periodic health check timer (non-blocking parallel probes)
+    // Periodic health check timer (non-blocking parallel real HTTPS probes)
     let timer = slint::Timer::default();
     {
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
         let h_rx = Rc::clone(&health_rx);
+        let d_run = Rc::clone(&diag_running);
         let interval = Duration::from_secs(cfg.check_interval_secs.max(10));
         timer.start(slint::TimerMode::Repeated, interval, move || {
-            if !be.borrow().is_running() || mgr.borrow().state == AppState::Searching {
+            if d_run.get() || !be.borrow().is_running() || mgr.borrow().state == AppState::Searching
+            {
                 return;
             }
             if h_rx.borrow().is_some() {
@@ -1040,7 +1308,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (tx, rx) = std::sync::mpsc::channel();
             *h_rx.borrow_mut() = Some(rx);
             std::thread::spawn(move || {
-                let results = probe_sites_parallel(&sites, Duration::from_secs(2));
+                let results = probe_sites_real(&sites, Duration::from_secs(4));
                 let _ = tx.send(results);
             });
         });
@@ -1050,6 +1318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = backend.borrow_mut().stop();
     if !cfg!(feature = "preview") {
+        kill_stale_goodbyedpi();
         stop_windivert_service();
     }
     Ok(())

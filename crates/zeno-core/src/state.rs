@@ -15,7 +15,7 @@ pub enum AppState {
     Error(String),
 }
 
-/// Coordinates application state, health checks, and TTL search.
+/// Coordinates application state, health checks, and auto-tune preset ladder.
 #[derive(Debug, Clone)]
 pub struct StateManager {
     pub state: AppState,
@@ -60,7 +60,7 @@ impl StateManager {
     }
 
     /// Process a batch of health check results.
-    /// Returns `Some(new_strategy)` if a TTL search was started and the backend must apply it.
+    /// Returns `Some(new_strategy)` if auto-tune started and the backend must restart with it.
     pub fn on_health_results(&mut self, results: &[HealthCheckResult]) -> Option<Strategy> {
         self.health.apply_results(results);
         match self.health.overall_status() {
@@ -70,8 +70,7 @@ impl StateManager {
                 None
             }
             HealthStatus::Unreachable => {
-                self.warning =
-                    Some("Unreachable: IP block or offline — TTL search cannot fix this".into());
+                self.warning = Some("Unreachable: blocked by IP/DNS, Zeno can't fix this".into());
                 self.state = AppState::Unreachable;
                 None
             }
@@ -85,8 +84,8 @@ impl StateManager {
         }
     }
 
-    /// Process a single health check result during an active TTL search.
-    /// Returns `Some(strategy)` if the backend should apply a new/restored strategy.
+    /// Process a single health check result during an active auto-tune search.
+    /// Returns `Some(strategy)` if the backend should restart with a new/restored strategy.
     pub fn on_ttl_result(&mut self, result: HealthStatus) -> Option<Strategy> {
         match self.ttl_search.advance(result) {
             TtlSearchAction::TryNext(next) => {
@@ -101,9 +100,11 @@ impl StateManager {
                 Some(winning)
             }
             TtlSearchAction::GiveUp(restored) => {
-                self.warning =
-                    Some("No working TTL found (1–12); restored previous strategy".into());
-                self.state = AppState::On;
+                self.warning = Some(
+                    "No working preset found; restored previous strategy. Run diagnostics in Logs."
+                        .into(),
+                );
+                self.state = AppState::Blocked;
                 self.strategy = restored.clone();
                 Some(restored)
             }
@@ -145,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn ttl_give_up_restores_previous_and_warns() {
+    fn ladder_give_up_restores_previous_and_warns() {
         let initial = Strategy::default();
         let mut mgr = StateManager::new(initial.clone(), vec!["a.com".into()], 90);
         mgr.mark_running();
@@ -155,12 +156,13 @@ mod tests {
             latency_ms: None,
         }]);
 
-        for _ in 1..12 {
+        // 1..12 TTLs + 6 alt modes = 18 total steps (1 started, 17 advances + 1 final)
+        for _ in 0..17 {
             mgr.on_ttl_result(HealthStatus::Blocked);
         }
         let restored = mgr.on_ttl_result(HealthStatus::Blocked).unwrap();
         assert_eq!(restored, initial);
-        assert_eq!(mgr.state, AppState::On);
+        assert_eq!(mgr.state, AppState::Blocked);
         assert!(mgr.warning.is_some());
     }
 }

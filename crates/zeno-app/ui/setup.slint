@@ -170,7 +170,7 @@ export component SetupApp inherits Window {
                             padding: 12px;
                             spacing: 8px;
                             Text {
-                                text: "Zeno is licensed under the MIT License.\n\nThird-Party Notices:\n• GoodbyeDPI techniques — Apache License 2.0 (ValdikSS)\n• WinDivert 2.2.2 — GNU LGPLv3 (basil00)\n• Slint UI Toolkit — Royalty-free / GPLv3\n• Inter Font / Segoe UI — SIL OFL / System\n\nZeno is not a VPN. It does not encrypt traffic, hide destination IP addresses, or bypass IP-level blocks. Use only where lawful.";
+                                text: "Zeno is licensed under the MIT License.\n\nThird-Party Notices:\n• GoodbyeDPI 0.2.2 — Apache License 2.0 (ValdikSS)\n• WinDivert (WinDivert1.4) — GNU LGPLv3 (basil00)\n• Slint UI Toolkit — Royalty-free / GPLv3\n• Inter Font / Segoe UI — SIL OFL / System\n\nZeno is not a VPN. It does not encrypt traffic, hide destination IP addresses, or bypass IP-level blocks. Use only where lawful.";
                                 font-size: 12px;
                                 color: Theme.ink;
                                 wrap: word-wrap;
@@ -273,7 +273,7 @@ export component SetupApp inherits Window {
                 CheckBox { text: "Keep Zeno running in the system tray when I close the window"; checked <=> root.opt-tray; }
                 CheckBox { text: "Allow Zeno through Windows Firewall"; checked <=> root.opt-firewall; }
                 Text {
-                    text: "If Windows Security flags WinDivert64.sys, review it in Windows Security → Protection history.";
+                    text: "If Windows Security flags goodbyedpi.exe or WinDivert64.sys, review it in Windows Security → Protection history.";
                     font-size: 11px;
                     color: Theme.muted;
                     wrap: word-wrap;

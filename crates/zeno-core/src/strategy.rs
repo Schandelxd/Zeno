@@ -1,4 +1,28 @@
+use crate::error::{Result, ZenoError};
 use serde::{Deserialize, Serialize};
+
+fn default_true() -> bool {
+    true
+}
+
+/// Verified GoodbyeDPI v0.2.2 preset modes used by the auto-tune ladder.
+/// All flags emitted by this enum were verified directly against GoodbyeDPI v0.2.2.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum BypassPreset {
+    /// Sidestep default: `-e 2 --reverse-frag --max-payload --wrong-chksum` (or Manual overrides).
+    #[default]
+    Standard,
+    /// Alternative active mode with wrong TCP sequence: `-e 2 --reverse-frag --max-payload --wrong-seq`.
+    WrongSeq,
+    /// GoodbyeDPI built-in modern mode `-5` (`-f 2 -e 2 --auto-ttl --reverse-frag --max-payload`).
+    Mode5,
+    /// GoodbyeDPI built-in modern mode `-6` (`-f 2 -e 2 --wrong-seq --reverse-frag --max-payload`).
+    Mode6,
+    /// Passive DPI block + reverse frag + low TTL without `--wrong-chksum` (VM/router-friendly).
+    PassiveLowTtl(u8),
+    /// GoodbyeDPI legacy maximum-compatibility mode `-1`.
+    Mode1,
+}
 
 /// Desync strategy configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -7,12 +31,21 @@ pub struct Strategy {
     pub split_position: SplitPosition,
     /// Whether to send fragments in reverse order.
     pub reverse_frag: bool,
-    /// Whether to maximize TCP payload size / avoid coalescing.
+    /// Whether to maximize TCP payload size / avoid coalescing (`--max-payload`).
     pub max_payload: bool,
-    /// Decoy invalidation method.
+    /// Decoy invalidation method (`WrongChecksum` or `LowTtl(1..=12)`).
     pub decoy_method: DecoyMethod,
     /// Decoy SNI hostname to present to the middlebox.
     pub decoy_sni: String,
+    /// GoodbyeDPI preset family.
+    #[serde(default)]
+    pub preset: BypassPreset,
+    /// Drop outbound UDP/443 (QUIC) so browsers fall back to TCP/443.
+    #[serde(default = "default_true")]
+    pub block_quic: bool,
+    /// Redirect plain UDP/53 DNS to a public resolver (`1.1.1.1`) via GoodbyeDPI.
+    #[serde(default)]
+    pub use_public_dns: bool,
 }
 
 /// Where to split the real TLS ClientHello.
@@ -35,15 +68,131 @@ pub enum DecoyMethod {
 
 impl Default for Strategy {
     fn default() -> Self {
-        // Equivalent to GoodbyeDPI: -e 2 --reverse-frag --max-payload --wrong-chksum
+        // Exact Sidestep default flags: -e 2 --reverse-frag --max-payload --wrong-chksum
         Self {
             split_position: SplitPosition::Offset(2),
             reverse_frag: true,
             max_payload: true,
             decoy_method: DecoyMethod::WrongChecksum,
             decoy_sni: "www.google.com".to_owned(),
+            preset: BypassPreset::Standard,
+            block_quic: true,
+            use_public_dns: false,
         }
     }
+}
+
+/// Fixed allowlisted public DNS redirect arguments (Cloudflare 1.1.1.1 / 2606:4700:4700::1111).
+const PUBLIC_DNS_ARGS: &[&str] = &[
+    "--dns-addr",
+    "1.1.1.1",
+    "--dns-port",
+    "53",
+    "--dnsv6-addr",
+    "2606:4700:4700::1111",
+    "--dnsv6-port",
+    "53",
+];
+
+/// Validate `strategy` fields and build a strictly allowlisted argument vector for
+/// `goodbyedpi.exe` (v0.2.2). Never interpolates raw user text or invokes a shell.
+pub fn build_goodbyedpi_args(strategy: &Strategy) -> Result<Vec<String>> {
+    let mut args: Vec<String> = match strategy.preset {
+        BypassPreset::Standard => {
+            let frag_size = match strategy.split_position {
+                SplitPosition::Offset(pos) => {
+                    if !(1..=65535).contains(&pos) {
+                        return Err(ZenoError::Strategy(
+                            "HTTPS fragment size must be between 1 and 65535".into(),
+                        ));
+                    }
+                    pos
+                }
+                SplitPosition::MidSni => 2,
+            };
+
+            let mut out = vec!["-e".to_owned(), frag_size.to_string()];
+            if strategy.reverse_frag {
+                out.push("--reverse-frag".to_owned());
+            } else {
+                out.push("--native-frag".to_owned());
+            }
+            if strategy.max_payload {
+                out.push("--max-payload".to_owned());
+            }
+            match strategy.decoy_method {
+                DecoyMethod::WrongChecksum => {
+                    out.push("--wrong-chksum".to_owned());
+                }
+                DecoyMethod::LowTtl(ttl) => {
+                    if !(1..=12).contains(&ttl) {
+                        return Err(ZenoError::Strategy("TTL must be between 1 and 12".into()));
+                    }
+                    out.push("--wrong-chksum".to_owned());
+                    out.push("--set-ttl".to_owned());
+                    out.push(ttl.to_string());
+                }
+            }
+            out
+        }
+        BypassPreset::WrongSeq => vec![
+            "-e".to_owned(),
+            "2".to_owned(),
+            "--reverse-frag".to_owned(),
+            "--max-payload".to_owned(),
+            "--wrong-seq".to_owned(),
+        ],
+        BypassPreset::Mode5 => vec!["-5".to_owned()],
+        BypassPreset::Mode6 => vec!["-6".to_owned()],
+        BypassPreset::PassiveLowTtl(ttl) => {
+            if !(1..=12).contains(&ttl) {
+                return Err(ZenoError::Strategy("TTL must be between 1 and 12".into()));
+            }
+            vec![
+                "-p".to_owned(),
+                "-e".to_owned(),
+                "2".to_owned(),
+                "--reverse-frag".to_owned(),
+                "--max-payload".to_owned(),
+                "--set-ttl".to_owned(),
+                ttl.to_string(),
+            ]
+        }
+        BypassPreset::Mode1 => vec!["-1".to_owned()],
+    };
+
+    if strategy.use_public_dns {
+        for flag in PUBLIC_DNS_ARGS {
+            args.push((*flag).to_owned());
+        }
+    }
+
+    Ok(args)
+}
+
+/// Format active GoodbyeDPI flags as a single readable command-flag summary.
+pub fn format_active_flags(strategy: &Strategy) -> String {
+    match build_goodbyedpi_args(strategy) {
+        Ok(args) => args.join(" "),
+        Err(_) => "-e 2 --reverse-frag --max-payload --wrong-chksum".to_owned(),
+    }
+}
+
+/// Build the fallback alternative GoodbyeDPI modes tried if `--wrong-chksum` + TTL 1..12 fails.
+pub fn alternative_presets(base: &Strategy) -> Vec<Strategy> {
+    let mk = |preset: BypassPreset| {
+        let mut s = base.clone();
+        s.preset = preset;
+        s
+    };
+    vec![
+        mk(BypassPreset::WrongSeq),
+        mk(BypassPreset::Mode5),
+        mk(BypassPreset::Mode6),
+        mk(BypassPreset::PassiveLowTtl(3)),
+        mk(BypassPreset::PassiveLowTtl(5)),
+        mk(BypassPreset::Mode1),
+    ]
 }
 
 #[cfg(test)]
@@ -51,13 +200,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_strategy_matches_spec() {
+    fn default_strategy_matches_sidestep_flags() {
         let s = Strategy::default();
         assert_eq!(s.split_position, SplitPosition::Offset(2));
         assert!(s.reverse_frag);
         assert!(s.max_payload);
         assert_eq!(s.decoy_method, DecoyMethod::WrongChecksum);
         assert_eq!(s.decoy_sni, "www.google.com");
+        assert!(s.block_quic);
+        assert!(!s.use_public_dns);
+
+        let args = build_goodbyedpi_args(&s).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "-e",
+                "2",
+                "--reverse-frag",
+                "--max-payload",
+                "--wrong-chksum"
+            ]
+        );
+    }
+
+    #[test]
+    fn low_ttl_adds_set_ttl_flag() {
+        let s = Strategy {
+            decoy_method: DecoyMethod::LowTtl(4),
+            ..Default::default()
+        };
+        let args = build_goodbyedpi_args(&s).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "-e",
+                "2",
+                "--reverse-frag",
+                "--max-payload",
+                "--wrong-chksum",
+                "--set-ttl",
+                "4"
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_ttl_and_fragment_size() {
+        let bad_ttl = Strategy {
+            decoy_method: DecoyMethod::LowTtl(99),
+            ..Default::default()
+        };
+        assert!(build_goodbyedpi_args(&bad_ttl).is_err());
+
+        let bad_frag = Strategy {
+            split_position: SplitPosition::Offset(0),
+            ..Default::default()
+        };
+        assert!(build_goodbyedpi_args(&bad_frag).is_err());
+    }
+
+    #[test]
+    fn public_dns_adds_fixed_cloudflare_flags() {
+        let s = Strategy {
+            use_public_dns: true,
+            ..Default::default()
+        };
+        let args = build_goodbyedpi_args(&s).unwrap();
+        assert!(args.windows(2).any(|w| w == ["--dns-addr", "1.1.1.1"]));
+        assert!(args.windows(2).any(|w| w == ["--dns-port", "53"]));
     }
 
     #[test]
@@ -68,6 +278,9 @@ mod tests {
             max_payload: true,
             decoy_method: DecoyMethod::LowTtl(4),
             decoy_sni: "example.com".to_owned(),
+            preset: BypassPreset::Standard,
+            block_quic: true,
+            use_public_dns: false,
         };
         let encoded = toml::to_string(&s).expect("serialize strategy");
         let decoded: Strategy = toml::from_str(&encoded).expect("deserialize strategy");

@@ -4,14 +4,178 @@ use std::time::SystemTime;
 /// Result of probing a single test site through the bypass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HealthStatus {
-    /// Server replied (TLS ServerHello or alert).
+    /// Full HTTPS request succeeded through the OS network/TLS stack (cert valid + HTTP status received).
     Passed,
-    /// Connection was reset or timed out after sending ClientHello (SNI block).
+    /// TCP connected, but TLS handshake or HTTP request was reset/timed out (SNI/DPI block).
     Blocked,
-    /// TCP connection could not be established at all (IP block or offline).
+    /// DNS failed/poisoned or TCP connection could not be established at all (IP/DNS block or offline).
     Unreachable,
     /// Not yet checked.
     Unknown,
+}
+
+/// DNS check status for a site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsCheckStatus {
+    Ok(Vec<String>),
+    Poisoned { ips: Vec<String>, reason: String },
+    Failed(String),
+}
+
+/// Step-level outcome for diagnostics (TCP connect, TLS handshake, HTTP request).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOutcome {
+    Passed(String),
+    Failed(String),
+    Skipped(String),
+}
+
+/// Honest overall verdict for a site in diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticVerdict {
+    /// Site loaded cleanly with bypass OFF.
+    NoBlockDetected,
+    /// Site failed with bypass OFF and succeeded with bypass ON.
+    BypassWorking,
+    /// TCP connected, but TLS/HTTP still reset or timed out even with bypass ON.
+    StillBlocked,
+    /// Blocked by IP or DNS (DNS poisoned/failed or TCP connect refused/timed out).
+    BlockedByIpOrDns,
+}
+
+impl DiagnosticVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            DiagnosticVerdict::NoBlockDetected => "No block detected",
+            DiagnosticVerdict::BypassWorking => "Passed (bypass working)",
+            DiagnosticVerdict::StillBlocked => "Blocked (SNI/TLS reset even with bypass on)",
+            DiagnosticVerdict::BlockedByIpOrDns => {
+                "Unreachable: blocked by IP/DNS, Zeno can't fix this"
+            }
+        }
+    }
+}
+
+/// Step-by-step diagnostic pass for a single site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteDiagnostic {
+    pub site: String,
+    pub dns: DnsCheckStatus,
+    pub tcp_connect: StepOutcome,
+    pub tls_handshake: StepOutcome,
+    pub http_status: Option<u16>,
+    pub http_detail: String,
+    pub latency_ms: Option<u64>,
+}
+
+/// Combined Bypass-OFF + Bypass-ON diagnostic comparison for one site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteDiagnosticComparison {
+    pub site: String,
+    pub off: SiteDiagnostic,
+    pub on: SiteDiagnostic,
+    pub verdict: DiagnosticVerdict,
+}
+
+/// Complete plain-text diagnostics report (no user identifiers, paths, or secrets).
+#[derive(Debug, Clone)]
+pub struct DiagnosticsReport {
+    pub timestamp_utc: String,
+    pub zeno_version: String,
+    pub os_version: String,
+    pub active_flags: String,
+    pub quic_blocked: bool,
+    pub public_dns_enabled: bool,
+    pub sites: Vec<SiteDiagnosticComparison>,
+}
+
+impl DiagnosticsReport {
+    pub fn format_plain_text(&self) -> String {
+        let mut lines = Vec::new();
+        lines.push("Zeno Diagnostics Report".to_owned());
+        lines.push(format!("Time (UTC): {}", self.timestamp_utc));
+        lines.push(format!("Zeno Version: {}", self.zeno_version));
+        lines.push(format!("OS: {}", self.os_version));
+        lines.push(format!("Active Flags: {}", self.active_flags));
+        lines.push(format!(
+            "QUIC Block (UDP 443): {}",
+            if self.quic_blocked {
+                "Enabled"
+            } else {
+                "Disabled"
+            }
+        ));
+        lines.push(format!(
+            "Public DNS Resolver: {}",
+            if self.public_dns_enabled {
+                "Enabled (1.1.1.1 / 2606:4700:4700::1111; browser DoH overrides)"
+            } else {
+                "Disabled"
+            }
+        ));
+        lines.push(String::new());
+
+        for entry in &self.sites {
+            lines.push(format!("=== {} ===", entry.site));
+            lines.push(format!("Verdict: {}", entry.verdict.label()));
+            lines.push(format_pass("Bypass OFF", &entry.off));
+            lines.push(format_pass("Bypass ON ", &entry.on));
+            lines.push(String::new());
+        }
+
+        lines.join("\n")
+    }
+}
+
+fn format_dns(dns: &DnsCheckStatus) -> String {
+    match dns {
+        DnsCheckStatus::Ok(ips) => format!("OK ({})", ips.join(", ")),
+        DnsCheckStatus::Poisoned { ips, reason } => {
+            format!("POISONED ({reason}; got {})", ips.join(", "))
+        }
+        DnsCheckStatus::Failed(err) => format!("FAILED ({err})"),
+    }
+}
+
+fn format_step(step: &StepOutcome) -> String {
+    match step {
+        StepOutcome::Passed(msg) => format!("OK ({msg})"),
+        StepOutcome::Failed(msg) => format!("FAIL ({msg})"),
+        StepOutcome::Skipped(msg) => format!("SKIP ({msg})"),
+    }
+}
+
+fn format_pass(label: &str, d: &SiteDiagnostic) -> String {
+    let http = match d.http_status {
+        Some(code) => format!("HTTP {code} ({})", d.http_detail),
+        None => format!("FAIL ({})", d.http_detail),
+    };
+    let lat = d
+        .latency_ms
+        .map(|ms| format!(" [{ms} ms]"))
+        .unwrap_or_default();
+    format!(
+        "  {label}: DNS={} | TCP={} | TLS={} | HTTP={}{lat}",
+        format_dns(&d.dns),
+        format_step(&d.tcp_connect),
+        format_step(&d.tls_handshake),
+        http
+    )
+}
+
+/// Compute honest verdict from Bypass OFF and Bypass ON diagnostic passes.
+pub fn compute_verdict(off: &SiteDiagnostic, on: &SiteDiagnostic) -> DiagnosticVerdict {
+    if off.http_status.is_some() {
+        return DiagnosticVerdict::NoBlockDetected;
+    }
+    if on.http_status.is_some() {
+        return DiagnosticVerdict::BypassWorking;
+    }
+    if !matches!(on.dns, DnsCheckStatus::Ok(_)) || matches!(on.tcp_connect, StepOutcome::Failed(_))
+    {
+        return DiagnosticVerdict::BlockedByIpOrDns;
+    }
+    DiagnosticVerdict::StillBlocked
 }
 
 /// Health status for a single monitored site.
@@ -126,51 +290,37 @@ impl HealthChecker {
     }
 }
 
-/// Build a minimal valid TLS 1.2/1.3 ClientHello for health-checking a hostname.
+/// Build a minimal valid TLS 1.2/1.3 ClientHello (used in local mock-middlebox tests).
 pub fn build_probe_client_hello(sni: &str) -> Vec<u8> {
     let sni_bytes = sni.as_bytes();
-    // SNI extension:
-    // ext_type(2) + ext_len(2) + list_len(2) + name_type(1) + name_len(2) + name
     let sni_ext_payload_len = 2 + 1 + 2 + sni_bytes.len();
     let sni_ext_total_len = 4 + sni_ext_payload_len;
 
     let extensions_len = sni_ext_total_len;
-    // Handshake body:
-    // client_version(2) + random(32) + session_id_len(1) + cipher_suites_len(2) + cipher(2)
-    // + comp_len(1) + comp(1) + ext_len(2) + extensions
     let hs_body_len = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extensions_len;
     let hs_total_len = 4 + hs_body_len;
 
     let mut out = Vec::with_capacity(5 + hs_total_len);
-    // TLS Record header
     out.push(0x16); // Handshake
     out.extend_from_slice(&[0x03, 0x01]); // TLS 1.0 record layer
     out.extend_from_slice(&(hs_total_len as u16).to_be_bytes());
 
-    // Handshake header
     out.push(0x01); // ClientHello
     let len_bytes = (hs_body_len as u32).to_be_bytes();
     out.extend_from_slice(&len_bytes[1..4]);
 
-    // Client version TLS 1.2
     out.extend_from_slice(&[0x03, 0x03]);
-    // 32 bytes random (deterministic non-secret probe bytes)
     out.extend_from_slice(&[0x5A; 32]);
-    // Session ID len = 0
     out.push(0x00);
-    // Cipher suites: 1 suite (TLS_AES_128_GCM_SHA256 0x1301)
     out.extend_from_slice(&2u16.to_be_bytes());
     out.extend_from_slice(&[0x13, 0x01]);
-    // Compression methods: 1 method (null = 0x00)
     out.push(0x01);
     out.push(0x00);
-    // Extensions length
     out.extend_from_slice(&(extensions_len as u16).to_be_bytes());
-    // SNI extension
     out.extend_from_slice(&0x0000u16.to_be_bytes());
     out.extend_from_slice(&(sni_ext_payload_len as u16).to_be_bytes());
     out.extend_from_slice(&((sni_bytes.len() + 3) as u16).to_be_bytes());
-    out.push(0x00); // host_name
+    out.push(0x00);
     out.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
     out.extend_from_slice(sni_bytes);
 
@@ -205,5 +355,56 @@ mod tests {
             },
         ]);
         assert_eq!(hc.overall_status(), HealthStatus::Blocked);
+    }
+
+    #[test]
+    fn diagnostics_report_detects_no_block_and_ip_block_honestly() {
+        let ok_diag = SiteDiagnostic {
+            site: "example.com".into(),
+            dns: DnsCheckStatus::Ok(vec!["93.184.216.34".into()]),
+            tcp_connect: StepOutcome::Passed("12 ms".into()),
+            tls_handshake: StepOutcome::Passed("TLS verified".into()),
+            http_status: Some(200),
+            http_detail: "OK".into(),
+            latency_ms: Some(40),
+        };
+        assert_eq!(
+            compute_verdict(&ok_diag, &ok_diag),
+            DiagnosticVerdict::NoBlockDetected
+        );
+
+        let ip_blocked = SiteDiagnostic {
+            site: "blocked.test".into(),
+            dns: DnsCheckStatus::Poisoned {
+                ips: vec!["127.0.0.1".into()],
+                reason: "Loopback sinkhole".into(),
+            },
+            tcp_connect: StepOutcome::Skipped("Blocked by DNS".into()),
+            tls_handshake: StepOutcome::Skipped("Skipped".into()),
+            http_status: None,
+            http_detail: "DNS poisoned".into(),
+            latency_ms: None,
+        };
+        assert_eq!(
+            compute_verdict(&ip_blocked, &ip_blocked),
+            DiagnosticVerdict::BlockedByIpOrDns
+        );
+    }
+
+    #[test]
+    fn diagnostics_plain_text_contains_no_user_paths() {
+        let report = DiagnosticsReport {
+            timestamp_utc: "2026-11-29T00:00:00Z".into(),
+            zeno_version: "0.3.0".into(),
+            os_version: "Windows 11".into(),
+            active_flags: "-e 2 --reverse-frag --max-payload --wrong-chksum".into(),
+            quic_blocked: true,
+            public_dns_enabled: false,
+            sites: vec![],
+        };
+        let text = report.format_plain_text();
+        assert!(text.contains("Zeno Diagnostics Report"));
+        assert!(text.contains("Active Flags: -e 2 --reverse-frag --max-payload --wrong-chksum"));
+        assert!(!text.contains("C:\\Users\\"));
     }
 }

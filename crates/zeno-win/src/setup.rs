@@ -493,25 +493,44 @@ mod tests {
 
     #[test]
     fn acceptance_missing_driver_detected_and_repaired() {
+        use sha2::{Digest, Sha256};
+
         let dir = std::env::temp_dir().join("zeno_repair_acceptance");
         let _ = std::fs::remove_dir_all(&dir);
         let vendor_dir = dir.join("vendor");
         std::fs::create_dir_all(&vendor_dir).unwrap();
-        std::fs::write(vendor_dir.join("WinDivert.dll"), b"dll-bytes").unwrap();
-        std::fs::write(vendor_dir.join("WinDivert64.sys"), b"sys-bytes").unwrap();
-        assert!(crate::driver::resolve_vendor_files(&vendor_dir).is_ok());
+
+        let gdpi_bytes = b"gdpi-bytes";
+        let dll_bytes = b"dll-bytes";
+        let sys_bytes = b"sys-bytes";
+        let h_gdpi = hex::encode(Sha256::digest(gdpi_bytes));
+        let h_dll = hex::encode(Sha256::digest(dll_bytes));
+        let h_sys = hex::encode(Sha256::digest(sys_bytes));
+
+        std::fs::write(vendor_dir.join("goodbyedpi.exe"), gdpi_bytes).unwrap();
+        std::fs::write(vendor_dir.join("WinDivert.dll"), dll_bytes).unwrap();
+        std::fs::write(vendor_dir.join("WinDivert64.sys"), sys_bytes).unwrap();
+        assert!(
+            crate::driver::resolve_vendor_files_with_hashes(&vendor_dir, &h_gdpi, &h_dll, &h_sys)
+                .is_ok()
+        );
 
         // Delete WinDivert64.sys and confirm friendly error message
         std::fs::remove_file(vendor_dir.join("WinDivert64.sys")).unwrap();
-        let err = crate::driver::resolve_vendor_files(&vendor_dir).unwrap_err();
+        let err =
+            crate::driver::resolve_vendor_files_with_hashes(&vendor_dir, &h_gdpi, &h_dll, &h_sys)
+                .unwrap_err();
         assert_eq!(
             err.to_string(),
             "Driver error: Zeno’s driver files are missing or damaged"
         );
 
         // Repair restores WinDivert64.sys and verification succeeds
-        std::fs::write(vendor_dir.join("WinDivert64.sys"), b"sys-bytes").unwrap();
-        assert!(crate::driver::resolve_vendor_files(&vendor_dir).is_ok());
+        std::fs::write(vendor_dir.join("WinDivert64.sys"), sys_bytes).unwrap();
+        assert!(
+            crate::driver::resolve_vendor_files_with_hashes(&vendor_dir, &h_gdpi, &h_dll, &h_sys)
+                .is_ok()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

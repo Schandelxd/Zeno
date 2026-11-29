@@ -283,6 +283,32 @@ impl<'a> WinDivertHandle<'a> {
         Ok(WinDivertHandle { handle, lib })
     }
 
+    /// Open a drop-only WinDivert handle (`WINDIVERT_FLAG_DROP`) that silently discards
+    /// matching packets in the kernel (used for blocking QUIC / UDP 443).
+    pub fn open_drop(lib: &'a WinDivertLib, filter: &str, priority: i16) -> Result<Self> {
+        let filter_c = CString::new(filter)
+            .map_err(|_| WinError::WinDivert("Filter string contains NUL byte".into()))?;
+
+        // SAFETY: `filter_c` is a valid C string; `WINDIVERT_FLAG_DROP` drops matching packets without recv/send.
+        let handle = unsafe {
+            (lib.open)(
+                filter_c.as_ptr(),
+                WINDIVERT_LAYER_NETWORK,
+                priority,
+                WINDIVERT_FLAG_DROP,
+            )
+        };
+        if handle == INVALID_HANDLE {
+            return Err(WinError::WinDivert(format!(
+                "WinDivertOpen(DROP) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        tracing::debug!("WinDivert drop handle opened (filter={filter:?}, priority={priority})");
+        Ok(WinDivertHandle { handle, lib })
+    }
+
     /// Block until a matching packet arrives.
     ///
     /// Returns `(bytes_written, address)`.  The caller must provide a buffer

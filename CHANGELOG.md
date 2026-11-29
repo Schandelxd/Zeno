@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.0 (2026-11-29) — Repair Update (GoodbyeDPI Engine + Real HTTPS + QUIC Drop)
+- **Switched underlying DPI bypass engine to supervised GoodbyeDPI v0.2.2 (`x86_64`)** (like Sidestep), removing the old native WinDivert packet-injection path while preserving the `DesyncBackend` trait.
+- **Process Supervision & Security:** `GoodbyeDpiBackend` spawns `goodbyedpi.exe` hidden (`CREATE_NO_WINDOW`), assigns it to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so it can never be orphaned on exit/crash/kill, restarts on unexpected crash, cleans stale processes/services (`WinDivert1.4`, `WinDivert`) at startup, verifies SHA-256 hashes of `goodbyedpi.exe`, `WinDivert.dll`, and `WinDivert64.sys` before every launch, and builds CLI flags strictly from a typed allowlist without a shell.
+- **Fixed Health Checks to Use Real HTTPS:** Replaced raw 70-byte TCP probes with fresh-session Windows WinHTTP HTTPS requests (OS Schannel TLS handshake + certificate validation + HTTP status received, `WINHTTP_DISABLE_KEEP_ALIVE` so sockets never bypass the filter).
+- **QUIC Blocking & DNS Diagnostics:** Added default-on **Block QUIC (UDP 443)** via WinDivert `WINDIVERT_FLAG_DROP` so browsers fall back to TCP, plus DNS sinkhole/poisoning detection, an optional **Use a public DNS resolver** toggle (`1.1.1.1`), and honest *"Unreachable: blocked by IP/DNS, Zeno can't fix this"* / *"No block detected"* reporting.
+- **Diagnostics Report (Logs → Run diagnostics):** Runs step-by-step DNS → TCP → TLS → HTTP checks with bypass OFF and ON, showing active flags and QUIC status with Copy/Export plain-text output.
+- **Docs & Proofs:** Added `docs/bypass-audit.md`, updated `mock_middlebox` integration test, added Job Object & tampered-binary tests, and updated `vendor/` notices (`Apache-2.0`, `LGPLv3`) and `.github/workflows/release.yml`.
+
 ## v0.2.9 (2026-11-29) — Repair Update
 - Fixed `WINDIVERT_ADDRESS` C ABI layout (`80` bytes matching WinDivert 2.2.2 instead of `32` bytes) and explicitly cleared `TCPChecksum` offload + set `Impostor` on decoy packets so hardware NICs do not overwrite corrupted decoy checksums.
 - Added full IPv6 TCP/443 desync support alongside IPv4, and added handling for >1460-byte multi-segment TLS 1.3 post-quantum (`ML-KEM`) ClientHellos used by Firefox/Zen/Chrome.

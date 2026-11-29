@@ -8,6 +8,10 @@ use zeno_core::config::{InstallMode, ZenoConfig};
 use zeno_win::downloader::{
     download_file_winhttp, extract_offline_payload, setup_temp_dir, verify_manifest_file,
 };
+use zeno_win::driver::{
+    EXPECTED_DLL_SHA256, EXPECTED_GOODBYEDPI_SHA256, EXPECTED_SYS_SHA256, stop_windivert_service,
+};
+use zeno_win::kill_stale_goodbyedpi;
 use zeno_win::setup::{WindowsSetupOps, install_atomic};
 use zeno_win::{
     InstallRequest, browse_for_folder, free_disk_space_bytes, is_safe_install_path, is_user_admin,
@@ -16,14 +20,14 @@ use zeno_win::{
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.2.9";
+const RELEASE_TAG: &str = "v0.3.0";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.2.9/Zeno.exe";
-const WINDIVERT_ZIP_URL: &str =
-    "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip";
-const WINDIVERT_ZIP_SIZE: u64 = 405137;
-const WINDIVERT_ZIP_SHA256: &str =
-    "63CB41763BB4B20F600B6DE04E991A9C2BE73279E317D4D82F237B150C5F3F15";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.3.0/Zeno.exe";
+const GOODBYEDPI_ZIP_URL: &str =
+    "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.2/goodbyedpi-0.2.2.zip";
+const GOODBYEDPI_ZIP_SIZE: u64 = 635_551;
+const GOODBYEDPI_ZIP_SHA256: &str =
+    "00A2F8B99CD817F8C7FC4C449033015F039D18AF213DE78CB66BF202277C0628";
 
 fn setup_log_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -50,13 +54,18 @@ const MIN_REQUIRED_BYTES: u64 = 25 * 1024 * 1024;
 // Build-time manifest hashes and embedded payloads
 const PINNED_EXE_SHA256: Option<&str> = option_env!("ZENO_PAYLOAD_SHA256");
 const PINNED_EXE_SIZE: Option<&str> = option_env!("ZENO_PAYLOAD_SIZE");
-const PINNED_DLL_SHA256: Option<&str> = option_env!("ZENO_WINDIVERT_DLL_SHA256");
-const PINNED_SYS_SHA256: Option<&str> = option_env!("ZENO_WINDIVERT_SYS_SHA256");
 const EMBEDDED_ZENO_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_zeno.bin"));
+const EMBEDDED_GOODBYEDPI_EXE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_goodbyedpi_exe.bin"));
 const EMBEDDED_WINDIVERT_DLL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_windivert_dll.bin"));
 const EMBEDDED_WINDIVERT_SYS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_windivert_sys.bin"));
+const EMBEDDED_LICENSE_GDPI: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_license_gdpi.txt"));
+const EMBEDDED_LICENSE_WD: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_license_wd.txt"));
+const EMBEDDED_NOTICE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_notice.txt"));
 
 fn friendly_download_error(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
@@ -120,17 +129,34 @@ fn run_install_worker(
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(&str, &str, i32),
 ) -> Result<PathBuf, (i32, String)> {
+    // Stop any running GoodbyeDPI / WinDivert service before replacing files
+    kill_stale_goodbyedpi();
+    stop_windivert_service();
+
     on_progress("Preparing staging folder…", "", 10);
     let staging = setup_temp_dir().map_err(|e| (4, e.to_string()))?;
     let staged_exe = staging.join("Zeno.exe");
-    let staged_dll = staging.join("vendor").join("WinDivert.dll");
-    let staged_sys = staging.join("vendor").join("WinDivert64.sys");
-    let _ = std::fs::create_dir_all(staging.join("vendor"));
+    let staged_vendor = staging.join("vendor");
+    let staged_gdpi = staged_vendor.join("goodbyedpi.exe");
+    let staged_dll = staged_vendor.join("WinDivert.dll");
+    let staged_sys = staged_vendor.join("WinDivert64.sys");
+    let staged_lic_gdpi = staged_vendor.join("LICENSE-GoodbyeDPI.txt");
+    let staged_lic_wd = staged_vendor.join("LICENSE-WinDivert.txt");
+    let staged_notice = staged_vendor.join("NOTICE.txt");
+    let _ = std::fs::create_dir_all(&staged_vendor);
 
     let expected_sha = PINNED_EXE_SHA256.unwrap_or("");
     let expected_sz = pinned_size();
-    let expected_dll_sha = PINNED_DLL_SHA256.unwrap_or("");
-    let expected_sys_sha = PINNED_SYS_SHA256.unwrap_or("");
+
+    if !EMBEDDED_LICENSE_GDPI.is_empty() {
+        let _ = std::fs::write(&staged_lic_gdpi, EMBEDDED_LICENSE_GDPI);
+    }
+    if !EMBEDDED_LICENSE_WD.is_empty() {
+        let _ = std::fs::write(&staged_lic_wd, EMBEDDED_LICENSE_WD);
+    }
+    if !EMBEDDED_NOTICE.is_empty() {
+        let _ = std::fs::write(&staged_notice, EMBEDDED_NOTICE);
+    }
 
     if let Some(ref zip_path) = params.offline_zip {
         log_setup(&format!(
@@ -180,56 +206,66 @@ fn run_install_worker(
             }
         }
 
-        // Driver binaries: use embedded bytes if present, otherwise download official WinDivert 2.2.2 zip
-        if !EMBEDDED_WINDIVERT_DLL.is_empty() && !EMBEDDED_WINDIVERT_SYS.is_empty() {
-            on_progress("Extracting WinDivert driver…", "", 70);
+        // Vendor binaries: use embedded bytes if all 3 are present, else download official GoodbyeDPI 0.2.2 zip
+        if !EMBEDDED_GOODBYEDPI_EXE.is_empty()
+            && !EMBEDDED_WINDIVERT_DLL.is_empty()
+            && !EMBEDDED_WINDIVERT_SYS.is_empty()
+        {
+            on_progress("Extracting GoodbyeDPI & WinDivert…", "", 70);
+            std::fs::write(&staged_gdpi, EMBEDDED_GOODBYEDPI_EXE)
+                .map_err(|e| (4, e.to_string()))?;
             std::fs::write(&staged_dll, EMBEDDED_WINDIVERT_DLL).map_err(|e| (4, e.to_string()))?;
             std::fs::write(&staged_sys, EMBEDDED_WINDIVERT_SYS).map_err(|e| (4, e.to_string()))?;
         } else {
-            on_progress("Downloading WinDivert 2.2.2…", "", 70);
-            let wd_zip = staging.join("WinDivert-2.2.2-A.zip");
+            on_progress("Downloading GoodbyeDPI 0.2.2…", "", 70);
+            let gdpi_zip = staging.join("goodbyedpi-0.2.2.zip");
             match download_file_winhttp(
-                WINDIVERT_ZIP_URL,
-                &wd_zip,
-                WINDIVERT_ZIP_SIZE,
+                GOODBYEDPI_ZIP_URL,
+                &gdpi_zip,
+                GOODBYEDPI_ZIP_SIZE,
                 &cancel,
                 |_, _, _| {},
             ) {
-                Ok(code) => log_setup(&format!("GET {WINDIVERT_ZIP_URL} -> HTTP {code}")),
+                Ok(code) => log_setup(&format!("GET {GOODBYEDPI_ZIP_URL} -> HTTP {code}")),
                 Err(e) => {
-                    log_setup(&format!("GET {WINDIVERT_ZIP_URL} -> ERROR: {e}"));
+                    log_setup(&format!("GET {GOODBYEDPI_ZIP_URL} -> ERROR: {e}"));
                     let _ = std::fs::remove_dir_all(&staging);
                     return Err((3, friendly_download_error(&e.to_string())));
                 }
             }
-            if let Err(e) = verify_manifest_file(&wd_zip, WINDIVERT_ZIP_SIZE, WINDIVERT_ZIP_SHA256)
+            if let Err(e) =
+                verify_manifest_file(&gdpi_zip, GOODBYEDPI_ZIP_SIZE, GOODBYEDPI_ZIP_SHA256)
             {
-                log_setup(&format!("Verify WinDivert zip failed: {e}"));
+                log_setup(&format!("Verify GoodbyeDPI zip failed: {e}"));
                 let _ = std::fs::remove_dir_all(&staging);
                 return Err((
                     3,
                     "The file didn't match the expected checksum, nothing was installed".into(),
                 ));
             }
-            let wd_extract = staging.join("wd_extract");
-            if let Err(e) = extract_offline_payload(&wd_zip, &wd_extract) {
-                log_setup(&format!("Extract WinDivert zip failed: {e}"));
+            let gdpi_extract = staging.join("gdpi_extract");
+            if let Err(e) = extract_offline_payload(&gdpi_zip, &gdpi_extract) {
+                log_setup(&format!("Extract GoodbyeDPI zip failed: {e}"));
                 let _ = std::fs::remove_dir_all(&staging);
                 return Err((
                     4,
-                    "Windows Security blocked WinDivert64.sys. Review it in Windows Security → Protection history, then click Retry.".into(),
+                    "Windows Security blocked GoodbyeDPI or WinDivert files. Review Protection history in Windows Security, then click Retry.".into(),
                 ));
             }
-            let x64 = wd_extract.join("WinDivert-2.2.2-A").join("x64");
-            if std::fs::copy(x64.join("WinDivert.dll"), &staged_dll).is_err()
+            let x64 = gdpi_extract.join("goodbyedpi-0.2.2").join("x86_64");
+            let lics = gdpi_extract.join("goodbyedpi-0.2.2").join("licenses");
+            if std::fs::copy(x64.join("goodbyedpi.exe"), &staged_gdpi).is_err()
+                || std::fs::copy(x64.join("WinDivert.dll"), &staged_dll).is_err()
                 || std::fs::copy(x64.join("WinDivert64.sys"), &staged_sys).is_err()
             {
                 let _ = std::fs::remove_dir_all(&staging);
                 return Err((
                     4,
-                    "Windows Security blocked WinDivert64.sys. Review it in Windows Security → Protection history, then click Retry.".into(),
+                    "Windows Security blocked goodbyedpi.exe or WinDivert64.sys. Review Protection history in Windows Security, then click Retry.".into(),
                 ));
             }
+            let _ = std::fs::copy(lics.join("LICENSE-goodbyedpi.txt"), &staged_lic_gdpi);
+            let _ = std::fs::copy(lics.join("LICENSE-windivert.txt"), &staged_lic_wd);
         }
     }
 
@@ -243,22 +279,41 @@ fn run_install_worker(
         let _ = std::fs::remove_dir_all(&staging);
         return Err((3, e.to_string()));
     }
-    if !staged_dll.exists() || !staged_sys.exists() {
+    if !staged_gdpi.exists() || !staged_dll.exists() || !staged_sys.exists() {
         let _ = std::fs::remove_dir_all(&staging);
         return Err((
             3,
-            "Required WinDivert driver files are missing from payload; nothing was installed."
+            "Required GoodbyeDPI / WinDivert binaries are missing from payload; nothing was installed."
                 .into(),
         ));
     }
-    if let Err(e) = verify_manifest_file(&staged_dll, 0, expected_dll_sha) {
+    if verify_manifest_file(&staged_gdpi, 0, EXPECTED_GOODBYEDPI_SHA256).is_err()
+        || verify_manifest_file(&staged_dll, 0, EXPECTED_DLL_SHA256).is_err()
+        || verify_manifest_file(&staged_sys, 0, EXPECTED_SYS_SHA256).is_err()
+    {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err((3, e.to_string()));
+        return Err((
+            3,
+            "The file didn't match the expected checksum, nothing was installed".into(),
+        ));
     }
-    if let Err(e) = verify_manifest_file(&staged_sys, 0, expected_sys_sha) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err((3, e.to_string()));
-    }
+
+    let copy_vendor_into = |dst_vendor: &Path| -> std::io::Result<()> {
+        std::fs::create_dir_all(dst_vendor)?;
+        std::fs::copy(&staged_gdpi, dst_vendor.join("goodbyedpi.exe"))?;
+        std::fs::copy(&staged_dll, dst_vendor.join("WinDivert.dll"))?;
+        std::fs::copy(&staged_sys, dst_vendor.join("WinDivert64.sys"))?;
+        for (src, name) in [
+            (&staged_lic_gdpi, "LICENSE-GoodbyeDPI.txt"),
+            (&staged_lic_wd, "LICENSE-WinDivert.txt"),
+            (&staged_notice, "NOTICE.txt"),
+        ] {
+            if src.exists() {
+                let _ = std::fs::copy(src, dst_vendor.join(name));
+            }
+        }
+        Ok(())
+    };
 
     let installed_exe = if params.pick_install {
         on_progress("Installing Zeno and driver…", "", 85);
@@ -273,25 +328,19 @@ fn run_install_worker(
         let mut ops = WindowsSetupOps;
         let exe = install_atomic(&mut ops, &req).map_err(|e| (4, e.to_string()))?;
 
-        // Copy verified driver files into <target_dir>/vendor; roll back everything on failure
         let dst_vendor = params.target_dir.join("vendor");
-        if let Err(e) = (|| -> std::io::Result<()> {
-            std::fs::create_dir_all(&dst_vendor)?;
-            std::fs::copy(&staged_dll, dst_vendor.join("WinDivert.dll"))?;
-            std::fs::copy(&staged_sys, dst_vendor.join("WinDivert64.sys"))?;
-            Ok(())
-        })() {
+        if let Err(e) = copy_vendor_into(&dst_vendor) {
             let _ = zeno_win::uninstall_atomic(&mut ops, &params.target_dir);
             let _ = std::fs::remove_dir_all(&staging);
             return Err((
                 4,
-                format!("Failed to install driver files (rolled back): {e}"),
+                format!("Failed to install engine & driver files (rolled back): {e}"),
             ));
         }
 
-        // Persist user's initial config in %LOCALAPPDATA%\Zeno\config.toml
         if params.firewall_rule {
             let _ = zeno_win::setup::add_firewall_rule(&exe);
+            let _ = zeno_win::setup::add_firewall_rule(&dst_vendor.join("goodbyedpi.exe"));
         }
         let cfg = ZenoConfig {
             install_mode: InstallMode::Installed {
@@ -306,19 +355,11 @@ fn run_install_worker(
         exe
     } else {
         on_progress("Extracting Portable Zeno…", "", 85);
-        std::fs::create_dir_all(params.target_dir.join("vendor"))
-            .map_err(|e| (4, e.to_string()))?;
+        std::fs::create_dir_all(&params.target_dir).map_err(|e| (4, e.to_string()))?;
         let dest_exe = params.target_dir.join("Zeno.exe");
         if let Err(e) = (|| -> std::io::Result<()> {
             std::fs::copy(&staged_exe, &dest_exe)?;
-            std::fs::copy(
-                &staged_dll,
-                params.target_dir.join("vendor").join("WinDivert.dll"),
-            )?;
-            std::fs::copy(
-                &staged_sys,
-                params.target_dir.join("vendor").join("WinDivert64.sys"),
-            )?;
+            copy_vendor_into(&params.target_dir.join("vendor"))?;
             Ok(())
         })() {
             let _ = std::fs::remove_dir_all(&params.target_dir);
@@ -338,13 +379,16 @@ fn run_install_worker(
         dest_exe
     };
 
-    // Post-install verification: confirm every installed file exists and matches its hash before Finished
+    // Post-install verification: confirm every installed binary exists and matches its pinned hash
     on_progress("Verifying installed files…", "", 95);
-    let installed_dll = params.target_dir.join("vendor").join("WinDivert.dll");
-    let installed_sys = params.target_dir.join("vendor").join("WinDivert64.sys");
+    let dst_vendor = params.target_dir.join("vendor");
+    let installed_gdpi = dst_vendor.join("goodbyedpi.exe");
+    let installed_dll = dst_vendor.join("WinDivert.dll");
+    let installed_sys = dst_vendor.join("WinDivert64.sys");
     if verify_manifest_file(&installed_exe, expected_sz, expected_sha).is_err()
-        || verify_manifest_file(&installed_dll, 0, expected_dll_sha).is_err()
-        || verify_manifest_file(&installed_sys, 0, expected_sys_sha).is_err()
+        || verify_manifest_file(&installed_gdpi, 0, EXPECTED_GOODBYEDPI_SHA256).is_err()
+        || verify_manifest_file(&installed_dll, 0, EXPECTED_DLL_SHA256).is_err()
+        || verify_manifest_file(&installed_sys, 0, EXPECTED_SYS_SHA256).is_err()
     {
         if params.pick_install {
             let mut ops = WindowsSetupOps;
@@ -502,7 +546,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(a) = app_weak.upgrade() else { return };
             let cur = a.get_step();
             if cur == 5 && !a.get_pick_install() {
-                a.set_step(3); // Portable skips Options
+                a.set_step(3);
             } else if cur > 0 {
                 a.set_step(cur - 1);
             }
@@ -613,7 +657,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(a) = app_weak.upgrade() else { return };
             let cur = a.get_step();
             match cur {
-                3 if !a.get_pick_install() => a.set_step(5), // Portable skips Options
+                3 if !a.get_pick_install() => a.set_step(5),
                 5 => start_fn(None),
                 _ => a.set_step(cur + 1),
             }
@@ -671,7 +715,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // If relaunched elevated with --run-install, jump straight to Installing and run worker
     if let Some(resume) = parse_elevated_resume() {
         app.set_pick_install(true);
         app.set_target_path(SharedString::from(

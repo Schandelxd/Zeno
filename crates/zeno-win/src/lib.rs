@@ -1,23 +1,28 @@
-//! Windows WinDivert backend, security/ACL helpers, setup/uninstall, and WinHttp speed test.
+//! Windows GoodbyeDPI + WinDivert backend, security/ACL helpers, setup/uninstall,
+//! real WinHTTP HTTPS diagnostics, and system tray integration.
 //!
 //! # Safety
-//! All `unsafe` FFI code is isolated in [`ffi`], [`security`], and [`speedtest_http`]
-//! with `// SAFETY:` comments on every block.
+//! All `unsafe` FFI code is isolated in [`backend`], [`driver`], [`ffi`], [`network`],
+//! [`security`], and [`speedtest_http`] with `// SAFETY:` comments on every block.
 
 pub mod backend;
 pub mod downloader;
 pub mod driver;
 pub mod error;
 pub mod ffi;
-pub mod packet;
+pub mod network;
 pub mod security;
 pub mod setup;
 pub mod speedtest_http;
 pub mod tray;
 pub mod window;
 
-pub use backend::WinDivertBackend;
+pub use backend::{GoodbyeDpiBackend, KillOnCloseJob, kill_stale_goodbyedpi};
 pub use error::WinError;
+pub use network::{
+    check_dns_for_host, check_poisoned_ip, current_utc_iso, diagnose_site, probe_site_https,
+    probe_sites_https_parallel, windows_os_summary,
+};
 pub use security::{SingleInstanceGuard, is_safe_install_path, is_user_admin, relaunch_elevated};
 pub use setup::{InstallRequest, SetupOps, install_atomic, uninstall_atomic};
 pub use speedtest_http::run_https_speed_test;

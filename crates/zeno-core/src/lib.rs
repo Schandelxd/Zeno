@@ -21,10 +21,17 @@ pub use backend::{BackendMetrics, DesyncBackend};
 pub use config::{InstallMode, Theme, ZenoConfig, validate_hostname};
 pub use error::{Result, ZenoError};
 pub use fragmenter::{Fragment, fragment_hello};
-pub use health::{HealthCheckRequest, HealthCheckResult, HealthChecker, HealthStatus, SiteHealth};
+pub use health::{
+    DiagnosticVerdict, DiagnosticsReport, DnsCheckStatus, HealthCheckRequest, HealthCheckResult,
+    HealthChecker, HealthStatus, SiteDiagnostic, SiteDiagnosticComparison, SiteHealth, StepOutcome,
+    compute_verdict,
+};
 pub use logs::{LogBuffer, LogEntry};
 pub use speedtest::{SpeedTestResult, SpeedTestState};
 pub use state::{AppState, StateManager};
-pub use strategy::{DecoyMethod, SplitPosition, Strategy};
+pub use strategy::{
+    BypassPreset, DecoyMethod, SplitPosition, Strategy, alternative_presets, build_goodbyedpi_args,
+    format_active_flags,
+};
 pub use tls::{ClientHello, build_decoy_hello, is_client_hello, parse_client_hello};
 pub use ttl_search::{TtlSearch, TtlSearchAction, TtlSearchState};

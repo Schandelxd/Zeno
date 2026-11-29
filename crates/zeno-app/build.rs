@@ -4,16 +4,22 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icons/zeno.ico");
     println!("cargo:rerun-if-changed=assets/icons/app.rc");
     println!("cargo:rerun-if-env-changed=ZENO_EMBED_EXE");
+    println!("cargo:rerun-if-changed=../../vendor/goodbyedpi.exe");
     println!("cargo:rerun-if-changed=../../vendor/WinDivert.dll");
     println!("cargo:rerun-if-changed=../../vendor/WinDivert64.sys");
+    println!("cargo:rerun-if-changed=../../vendor/LICENSE-GoodbyeDPI.txt");
+    println!("cargo:rerun-if-changed=../../vendor/LICENSE-WinDivert.txt");
+    println!("cargo:rerun-if-changed=../../vendor/NOTICE.txt");
 
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let out_path = std::path::Path::new(&out_dir);
 
     let embedded_dst = out_path.join("embedded_zeno.bin");
-    if let Ok(src) = std::env::var("ZENO_EMBED_EXE") {
+    if let Ok(src) = std::env::var("ZENO_EMBED_EXE")
+        && !src.is_empty()
+    {
         std::fs::copy(&src, &embedded_dst).expect("Failed to copy ZENO_EMBED_EXE");
-    } else if !embedded_dst.exists() {
+    } else {
         std::fs::write(&embedded_dst, b"").expect("Failed to write empty embedded_zeno.bin");
     }
 
@@ -23,14 +29,18 @@ fn main() {
         .join("..")
         .join("vendor");
     for (src_name, dst_name) in [
+        ("goodbyedpi.exe", "embedded_goodbyedpi_exe.bin"),
         ("WinDivert.dll", "embedded_windivert_dll.bin"),
         ("WinDivert64.sys", "embedded_windivert_sys.bin"),
+        ("LICENSE-GoodbyeDPI.txt", "embedded_license_gdpi.txt"),
+        ("LICENSE-WinDivert.txt", "embedded_license_wd.txt"),
+        ("NOTICE.txt", "embedded_notice.txt"),
     ] {
         let src = vendor_dir.join(src_name);
         let dst = out_path.join(dst_name);
         if src.exists() {
-            std::fs::copy(&src, &dst).expect("Failed to copy vendor binary");
-        } else if !dst.exists() {
+            std::fs::copy(&src, &dst).expect("Failed to copy vendor file");
+        } else {
             std::fs::write(&dst, b"").expect("Failed to write empty vendor placeholder");
         }
     }

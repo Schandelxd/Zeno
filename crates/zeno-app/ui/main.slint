@@ -870,7 +870,11 @@ component AdvancedScreen inherits VerticalLayout {
     in property <string> ttl-label;
     in property <string> frag-label;
     in property <string> fake-label;
+    in property <string> active-flags;
     in-out property <bool> max-payload;
+    in-out property <bool> block-quic;
+    in-out property <bool> use-public-dns;
+    in-out property <int> manual-ttl; // 0=Auto checksum, 1..12=Low TTL
     in-out property <string> speed-host;
 
     callback back();
@@ -925,8 +929,46 @@ component AdvancedScreen inherits VerticalLayout {
                     HorizontalLayout {
                         padding: 14px; padding-left: 16px; padding-right: 16px;
                         alignment: space-between;
-                        Text { text: "TTL"; font-size: 15px; color: Theme.ink; }
-                        Text { text: root.ttl-label; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+                        Text { text: "TTL"; font-size: 15px; color: Theme.ink; vertical-alignment: center; }
+                        if root.strategy-mode-idx == 0: Text { text: root.ttl-label; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+                        if root.strategy-mode-idx == 1: HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                width: 26px; height: 26px; border-radius: 6px;
+                                border-width: 1px; border-color: Theme.hairline;
+                                background: tm-ta.has-hover ? Theme.hover : Theme.surface;
+                                Text { text: "-"; font-size: 14px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
+                                tm-ta := TouchArea {
+                                    clicked => {
+                                        if root.manual-ttl > 0 {
+                                            root.manual-ttl -= 1;
+                                            root.strategy-changed();
+                                        }
+                                    }
+                                    mouse-cursor: pointer;
+                                }
+                            }
+                            Text {
+                                text: root.manual-ttl == 0 ? "Auto" : root.manual-ttl;
+                                font-size: 12px; color: Theme.ink; min-width: 34px;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            Rectangle {
+                                width: 26px; height: 26px; border-radius: 6px;
+                                border-width: 1px; border-color: Theme.hairline;
+                                background: tp-ta.has-hover ? Theme.hover : Theme.surface;
+                                Text { text: "+"; font-size: 14px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
+                                tp-ta := TouchArea {
+                                    clicked => {
+                                        if root.manual-ttl < 12 {
+                                            root.manual-ttl += 1;
+                                            root.strategy-changed();
+                                        }
+                                    }
+                                    mouse-cursor: pointer;
+                                }
+                            }
+                        }
                     }
                     Rectangle { height: 1px; background: Theme.hairline; }
                     HorizontalLayout {
@@ -951,6 +993,50 @@ component AdvancedScreen inherits VerticalLayout {
                         if root.strategy-mode-idx == 1: ToggleSwitch {
                             checked <=> root.max-payload;
                             toggled => { root.strategy-changed(); }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    HorizontalLayout {
+                        padding: 14px; padding-left: 16px; padding-right: 16px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: "Block QUIC (UDP 443)"; font-size: 15px; color: Theme.ink; }
+                            Text { text: "Forces browsers onto TCP so Zeno can protect traffic."; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleSwitch {
+                                checked <=> root.block-quic;
+                                toggled => { root.strategy-changed(); }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    HorizontalLayout {
+                        padding: 14px; padding-left: 16px; padding-right: 16px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: "Use a public DNS resolver"; font-size: 15px; color: Theme.ink; }
+                            Text { text: "Redirects UDP DNS to 1.1.1.1 if your network tampers with DNS. Browser DNS-over-HTTPS overrides this."; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleSwitch {
+                                checked <=> root.use-public-dns;
+                                toggled => { root.strategy-changed(); }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    HorizontalLayout {
+                        padding: 14px; padding-left: 16px; padding-right: 16px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: "Active flags"; font-size: 15px; color: Theme.ink; }
+                            Text { text: root.active-flags; font-size: 11px; font-family: "Consolas"; color: Theme.muted; wrap: word-wrap; }
                         }
                     }
                     Rectangle { height: 1px; background: Theme.hairline; }
@@ -1132,8 +1218,10 @@ component SitesScreen inherits VerticalLayout {
 component LogsScreen inherits VerticalLayout {
     in property <[LogRow]> logs;
     in property <string> log-feedback;
+    in property <bool> diagnostics-running: false;
 
     callback back();
+    callback run-diagnostics();
     callback copy-logs();
     callback export-logs();
 
@@ -1189,7 +1277,28 @@ component LogsScreen inherits VerticalLayout {
                 spacing: 8px;
                 Rectangle {
                     height: 36px;
-                    min-width: 88px;
+                    min-width: 132px;
+                    border-radius: 8px;
+                    background: Theme.ink;
+                    opacity: root.diagnostics-running ? 0.6 : 1.0;
+
+                    Text {
+                        text: root.diagnostics-running ? "Running…" : "Run diagnostics";
+                        font-size: 13px;
+                        font-weight: 500;
+                        color: Theme.btn-ink-text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    diag-ta := TouchArea {
+                        enabled: !root.diagnostics-running;
+                        clicked => { root.run-diagnostics(); }
+                        mouse-cursor: root.diagnostics-running ? default : pointer;
+                    }
+                }
+                Rectangle {
+                    height: 36px;
+                    min-width: 78px;
                     border-radius: 8px;
                     border-width: 1px;
                     border-color: Theme.hairline;
@@ -1200,7 +1309,7 @@ component LogsScreen inherits VerticalLayout {
                 }
                 Rectangle {
                     height: 36px;
-                    min-width: 88px;
+                    min-width: 78px;
                     border-radius: 8px;
                     border-width: 1px;
                     border-color: Theme.hairline;
@@ -1516,14 +1625,19 @@ export component App inherits Window {
     in-out property <string> ttl-label: "Auto (found: —)";
     in-out property <string> frag-label: "Split at 2, reverse order";
     in-out property <string> fake-label: "Bad checksum";
+    in-out property <string> active-flags: "-e 2 --reverse-frag --max-payload --wrong-chksum";
     in-out property <bool> max-payload: true;
+    in-out property <bool> block-quic: true;
+    in-out property <bool> use-public-dns: false;
+    in-out property <int> manual-ttl: 0;
 
     // Sites & Logs & About
     in-out property <string> new-site-input: "";
     in-out property <string> site-error: "";
     in-out property <[LogRow]> logs: [];
     in-out property <string> log-feedback: "";
-    in-out property <string> version-text: "0.1.0";
+    in-out property <bool> diagnostics-running: false;
+    in-out property <string> version-text: "0.3.0";
 
     // Setup
     in-out property <bool> pick-install: true;
@@ -1544,6 +1658,7 @@ export component App inherits Window {
     callback appearance-changed(int);
     callback strategy-changed();
     callback reset-auto();
+    callback run-diagnostics();
     callback copy-logs();
     callback export-logs();
     callback setup-continue();
@@ -1598,7 +1713,11 @@ export component App inherits Window {
                 ttl-label: root.ttl-label;
                 frag-label: root.frag-label;
                 fake-label: root.fake-label;
+                active-flags: root.active-flags;
                 max-payload <=> root.max-payload;
+                block-quic <=> root.block-quic;
+                use-public-dns <=> root.use-public-dns;
+                manual-ttl <=> root.manual-ttl;
                 speed-host: root.speed-host;
                 back => { root.current-page = "settings"; }
                 strategy-changed => { root.strategy-changed(); }
@@ -1617,7 +1736,9 @@ export component App inherits Window {
             if current-page == "logs": LogsScreen {
                 logs: root.logs;
                 log-feedback: root.log-feedback;
+                diagnostics-running: root.diagnostics-running;
                 back => { root.current-page = "settings"; }
+                run-diagnostics => { root.run-diagnostics(); }
                 copy-logs => { root.copy-logs(); }
                 export-logs => { root.export-logs(); }
             }

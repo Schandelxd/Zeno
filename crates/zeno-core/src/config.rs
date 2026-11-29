@@ -1,6 +1,6 @@
 use crate::error::{Result, ZenoError};
 use crate::speedtest::{DEFAULT_SPEED_TEST_HOST, SpeedTestResult};
-use crate::strategy::{DecoyMethod, SplitPosition, Strategy};
+use crate::strategy::{BypassPreset, DecoyMethod, SplitPosition, Strategy};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -161,6 +161,9 @@ impl ZenoConfig {
             self.strategy.decoy_sni = "www.google.com".to_owned();
         }
         if let DecoyMethod::LowTtl(ref mut ttl) = self.strategy.decoy_method {
+            *ttl = (*ttl).clamp(1, 12);
+        }
+        if let BypassPreset::PassiveLowTtl(ref mut ttl) = self.strategy.preset {
             *ttl = (*ttl).clamp(1, 12);
         }
         if let SplitPosition::Offset(ref mut off) = self.strategy.split_position {

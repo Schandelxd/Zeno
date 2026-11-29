@@ -1,0 +1,14 @@
+Zeno Third-Party Notices
+
+1. GoodbyeDPI (https://github.com/ValdikSS/GoodbyeDPI)
+   Copyright (c) ValdikSS and contributors
+   Licensed under the Apache License, Version 2.0 (see LICENSE-GoodbyeDPI.txt).
+
+2. WinDivert (https://github.com/basil00/WinDivert)
+   Copyright (c) basil00
+   Licensed under the GNU Lesser General Public License, Version 3 (see LICENSE-WinDivert.txt).
+   Complete source code for WinDivert is available at https://github.com/basil00/WinDivert.
+   Users may relink or substitute compatible WinDivert binaries under LGPLv3 Section 4.
+
+3. getline (NetBSD) / uthash (Troy D. Hanson)
+   Included in GoodbyeDPI; see LICENSE-getline.txt and LICENSE-uthash.txt.
