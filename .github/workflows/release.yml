@@ -63,21 +63,21 @@ jobs:
           "$h_setup  Zeno-Setup.exe" | Out-File -Encoding ascii "target\release\dist\Zeno-Setup.exe.sha256"
           "$h_offline  Zeno-Setup-Offline.exe" | Out-File -Encoding ascii "target\release\dist\Zeno-Setup-Offline.exe.sha256"
 
-          $notes = @"
-Fixes runtime close-to-tray persistence and single-UAC launch in `v0.4.1`:
-
-- Closing the window now hides Zeno to the system tray (`run_event_loop_until_quit`) and keeps the bypass running; Quit from the tray cleanly stops `goodbyedpi.exe` and removes the tray icon. Includes one-time tray close notification with Settings opt-out, left-click show/hide toggle, `TaskbarCreated` recovery without duplicates, and hidden UI redraw skip.
-- Zeno (`Zeno.exe`) now requests administrator rights once at launch (`requireAdministrator` manifest), removing the on-demand self-elevation relaunch that raced with `SingleInstanceGuard` and exited both processes.
-- Reworked single-instance handling with a restrictive DACL mutex (`Local\ZenoSingleInstanceMutex`), admin-only named-pipe IPC (`\\.\pipe\ZenoSingleInstanceIpc`) to bring hidden/running windows forward, cleanup of older non-elevated `Zeno.exe` processes, and persistent `%LOCALAPPDATA%\Zeno\app.log` tracing.
-
-Remaining unverified here (requires clean Windows 10/11 VMs): interactive UAC prompt/decline acceptance, Desktop/Windows Search shortcut screenshots, `explorer.exe` restart / Task Manager kill recovery, and `cargo deny`.
-
-Windows SmartScreen may show a warning for unsigned builds; verify the hash before running.
-
-SHA-256 Checksums:
-- `Zeno-Setup.exe`: `$h_setup`
-- `Zeno-Setup-Offline.exe`: `$h_offline`
-"@
+          $notes = @(
+            "Fixes runtime close-to-tray persistence and single-UAC launch in v0.4.1:",
+            "",
+            "- Closing the window now hides Zeno to the system tray (run_event_loop_until_quit) and keeps the bypass running; Quit from the tray cleanly stops goodbyedpi.exe and removes the tray icon. Includes one-time tray close notification with Settings opt-out, left-click show/hide toggle, TaskbarCreated recovery without duplicates, and hidden UI redraw skip.",
+            "- Zeno (Zeno.exe) now requests administrator rights once at launch (requireAdministrator manifest), removing the on-demand self-elevation relaunch that raced with SingleInstanceGuard and exited both processes.",
+            "- Reworked single-instance handling with a restrictive DACL mutex (Local\\ZenoSingleInstanceMutex), admin-only named-pipe IPC (\\\\.\\pipe\\ZenoSingleInstanceIpc) to bring hidden/running windows forward, cleanup of older non-elevated Zeno.exe processes, and persistent %LOCALAPPDATA%\\Zeno\\app.log tracing.",
+            "",
+            "Remaining unverified here (requires clean Windows 10/11 VMs): interactive UAC prompt/decline acceptance, Desktop/Windows Search shortcut screenshots, explorer.exe restart / Task Manager kill recovery, and cargo deny.",
+            "",
+            "Windows SmartScreen may show a warning for unsigned builds; verify the hash before running.",
+            "",
+            "SHA-256 Checksums:",
+            "- Zeno-Setup.exe: $h_setup",
+            "- Zeno-Setup-Offline.exe: $h_offline"
+          ) -join "`n"
           $notes | Out-File -Encoding utf8 "target\release\dist\RELEASE_NOTES.md"
 
       - name: Publish GitHub Release
