@@ -186,6 +186,11 @@ impl ZenoConfig {
         if let SplitPosition::Offset(ref mut off) = self.strategy.split_position {
             *off = (*off).clamp(1, 64);
         }
+        if let Some(p) = self.strategy.gaming_port
+            && !crate::strategy::ALLOWED_GAMING_PORTS.contains(&p)
+        {
+            self.strategy.gaming_port = None;
+        }
         if validate_hostname(&self.speed_test_host).is_err() {
             self.speed_test_host = DEFAULT_SPEED_TEST_HOST.to_owned();
         }

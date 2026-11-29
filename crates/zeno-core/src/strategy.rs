@@ -5,6 +5,9 @@ fn default_true() -> bool {
     true
 }
 
+/// Verified allowlisted additional TCP TLS ports for gaming launchers/chat (never arbitrary ports).
+pub const ALLOWED_GAMING_PORTS: &[u16] = &[5223, 2099, 8443];
+
 /// Verified GoodbyeDPI v0.2.3rc3-2 preset modes.
 /// Every flag emitted by this enum was verified directly against `goodbyedpi.c` (0.2.3rc3).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -12,6 +15,8 @@ pub enum BypassPreset {
     /// Sidestep default: `-e 2 --reverse-frag --max-payload --wrong-chksum` (+ `-q`, + `--set-ttl N`).
     #[default]
     Standard,
+    /// Gaming low-latency preset: `-e 2 --native-frag --max-payload --wrong-chksum` (+ `--port 5223`).
+    Gaming,
     /// SNI-split mode: `--frag-by-sni --reverse-frag --max-payload --wrong-chksum`.
     FragBySni,
     /// GoodbyeDPI 0.2.3rc3 modern default `-9` (or `-8` if QUIC blocking is off).
@@ -34,6 +39,7 @@ impl BypassPreset {
     pub fn label(self) -> &'static str {
         match self {
             BypassPreset::Standard => "Standard (Sidestep)",
+            BypassPreset::Gaming => "Gaming (Low Latency)",
             BypassPreset::FragBySni => "Split at SNI",
             BypassPreset::Mode9 => "Preset -9",
             BypassPreset::Mode7 => "Preset -7",
@@ -68,6 +74,13 @@ pub struct Strategy {
     /// Redirect plain UDP/53 DNS to a public resolver (`1.1.1.1`) via GoodbyeDPI.
     #[serde(default)]
     pub use_public_dns: bool,
+    /// Optimize for gaming on restricted Wi-Fi (`--native-frag`, `--max-payload`, `--port 5223/2099/8443`,
+    /// and pause background periodic probes once connected).
+    #[serde(default)]
+    pub gaming_mode: bool,
+    /// Optional extra TLS port for game launchers/chat (must be in [`ALLOWED_GAMING_PORTS`]).
+    #[serde(default)]
+    pub gaming_port: Option<u16>,
 }
 
 /// Where to split the real TLS ClientHello.
@@ -100,6 +113,8 @@ impl Default for Strategy {
             preset: BypassPreset::Standard,
             block_quic: true,
             use_public_dns: false,
+            gaming_mode: false,
+            gaming_port: None,
         }
     }
 }
@@ -120,7 +135,8 @@ const PUBLIC_DNS_ARGS: &[&str] = &[
 /// `goodbyedpi.exe` (v0.2.3rc3-2). Never interpolates raw user text or invokes a shell.
 pub fn build_goodbyedpi_args(strategy: &Strategy) -> Result<Vec<String>> {
     let mut args: Vec<String> = match strategy.preset {
-        BypassPreset::Standard => {
+        BypassPreset::Standard | BypassPreset::Gaming => {
+            let gaming = strategy.gaming_mode || strategy.preset == BypassPreset::Gaming;
             let mut out = match strategy.split_position {
                 SplitPosition::Offset(pos) => {
                     if !(1..=65535).contains(&pos) {
@@ -132,12 +148,13 @@ pub fn build_goodbyedpi_args(strategy: &Strategy) -> Result<Vec<String>> {
                 }
                 SplitPosition::MidSni => vec!["--frag-by-sni".to_owned()],
             };
-            if strategy.reverse_frag {
+            if strategy.reverse_frag && !gaming {
                 out.push("--reverse-frag".to_owned());
             } else {
+                // Gaming mode always uses `--native-frag` so TCP Window Size never shrinks.
                 out.push("--native-frag".to_owned());
             }
-            if strategy.max_payload {
+            if strategy.max_payload || gaming {
                 out.push("--max-payload".to_owned());
             }
             match strategy.decoy_method {
@@ -245,6 +262,19 @@ pub fn build_goodbyedpi_args(strategy: &Strategy) -> Result<Vec<String>> {
         }
     };
 
+    if let Some(port) = strategy.gaming_port {
+        if !ALLOWED_GAMING_PORTS.contains(&port) {
+            return Err(ZenoError::Strategy(format!(
+                "Gaming port {port} is outside allowlist ({ALLOWED_GAMING_PORTS:?})"
+            )));
+        }
+        args.push("--port".to_owned());
+        args.push(port.to_string());
+    } else if strategy.gaming_mode || strategy.preset == BypassPreset::Gaming {
+        args.push("--port".to_owned());
+        args.push("5223".to_owned());
+    }
+
     if strategy.use_public_dns {
         for flag in PUBLIC_DNS_ARGS {
             args.push((*flag).to_owned());
@@ -265,10 +295,12 @@ pub fn format_active_flags(strategy: &Strategy) -> String {
 /// Return the active TTL value in `strategy`, if any.
 pub fn active_ttl(strategy: &Strategy) -> Option<u8> {
     match strategy.preset {
-        BypassPreset::Standard | BypassPreset::FragBySni => match strategy.decoy_method {
-            DecoyMethod::LowTtl(t) => Some(t),
-            DecoyMethod::WrongChecksum => None,
-        },
+        BypassPreset::Standard | BypassPreset::Gaming | BypassPreset::FragBySni => {
+            match strategy.decoy_method {
+                DecoyMethod::LowTtl(t) => Some(t),
+                DecoyMethod::WrongChecksum => None,
+            }
+        }
         BypassPreset::PassiveLowTtl(t) => Some(t),
         _ => None,
     }
@@ -390,9 +422,35 @@ mod tests {
             preset: BypassPreset::Standard,
             block_quic: true,
             use_public_dns: false,
+            gaming_mode: false,
+            gaming_port: None,
         };
         let encoded = toml::to_string(&s).expect("serialize strategy");
         let decoded: Strategy = toml::from_str(&encoded).expect("deserialize strategy");
         assert_eq!(s, decoded);
+    }
+
+    #[test]
+    fn gaming_mode_uses_native_frag_max_payload_and_allowlisted_port() {
+        let s = Strategy {
+            gaming_mode: true,
+            max_payload: false,
+            gaming_port: Some(5223),
+            ..Default::default()
+        };
+        let args = build_goodbyedpi_args(&s).unwrap();
+        assert!(args.contains(&"--native-frag".to_owned()));
+        assert!(args.contains(&"--max-payload".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["--port", "5223"]));
+        assert!(!args.contains(&"--reverse-frag".to_owned()));
+    }
+
+    #[test]
+    fn rejects_disallowed_gaming_port() {
+        let s = Strategy {
+            gaming_port: Some(22),
+            ..Default::default()
+        };
+        assert!(build_goodbyedpi_args(&s).is_err());
     }
 }

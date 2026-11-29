@@ -29,6 +29,7 @@ Direct inspiration: [Cosmic-Infinity/Sidestep](https://github.com/Cosmic-Infinit
 4. **System Tray, On-Demand Speed Test & Step-by-Step Diagnostics:**  
    - **Background Tray:** Closing Zeno keeps it running in the Windows system tray (configurable in Settings). Left-click toggles the window; right-click offers Turn on/off, Open Zeno, and Quit. Launching Zeno a second time brings the existing window forward instead of opening a duplicate.
    - **Elevate Once at Launch:** `Zeno.exe` embeds a `requireAdministrator` manifest so Windows prompts once on launch (no mid-session relaunch). Scheduled logon startup runs elevated without a prompt in Installed mode (`--minimized` straight to tray).
+   - **Gaming Optimization (Valorant / Restricted Wi-Fi):** Toggle in **Advanced** uses fast `--native-frag` (no TCP window shrinking), enforces `--max-payload`, pauses background periodic probes once connected, and covers allowlisted Riot/Valorant/lobby TLS ports (`5223`, `2099`, `8443`) while leaving match UDP traffic untouched. Pair with **Use a public DNS resolver** on DNS-filtered campus/public Wi-Fi. Pure IP or UDP-port blocks cannot be bypassed by an SNI tool.
    - **Speed test:** Runs strictly on demand when you click **Run test** (`speed.cloudflare.com`).
    - **Logs → Run diagnostics:** Tests DNS → TCP → TLS → WinHTTP HTTPS step-by-step with bypass **OFF** and **ON**, and lets you **Copy** or **Export** a plain-text report with no secrets.
 

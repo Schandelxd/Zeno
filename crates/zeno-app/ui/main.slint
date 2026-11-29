@@ -882,7 +882,7 @@ component SettingsScreen inherits VerticalLayout {
 component AdvancedScreen inherits VerticalLayout {
     in-out property <int> strategy-mode-idx; // 0=Auto, 1=Manual
     in property <string> preset-label;
-    in-out property <int> manual-preset-idx; // 0..5
+    in-out property <int> manual-preset-idx; // 0..6
     in property <string> ttl-label;
     in property <string> frag-label;
     in property <string> fake-label;
@@ -890,6 +890,8 @@ component AdvancedScreen inherits VerticalLayout {
     in-out property <bool> max-payload;
     in-out property <bool> block-quic;
     in-out property <bool> use-public-dns;
+    in-out property <bool> gaming-mode;
+    in-out property <int> gaming-port-idx; // 0=5223, 1=2099, 2=8443
     in-out property <int> manual-ttl; // 0=Auto checksum, 1..12=Low TTL
     in-out property <string> speed-host;
 
@@ -957,7 +959,7 @@ component AdvancedScreen inherits VerticalLayout {
                                 Text { text: "<"; font-size: 13px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
                                 pm-ta := TouchArea {
                                     clicked => {
-                                        root.manual-preset-idx = root.manual-preset-idx > 0 ? root.manual-preset-idx - 1 : 5;
+                                        root.manual-preset-idx = root.manual-preset-idx > 0 ? root.manual-preset-idx - 1 : 6;
                                         root.strategy-changed();
                                     }
                                     mouse-cursor: pointer;
@@ -975,7 +977,7 @@ component AdvancedScreen inherits VerticalLayout {
                                 Text { text: ">"; font-size: 13px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
                                 pp-ta := TouchArea {
                                     clicked => {
-                                        root.manual-preset-idx = root.manual-preset-idx < 5 ? root.manual-preset-idx + 1 : 0;
+                                        root.manual-preset-idx = root.manual-preset-idx < 6 ? root.manual-preset-idx + 1 : 0;
                                         root.strategy-changed();
                                     }
                                     mouse-cursor: pointer;
@@ -1085,6 +1087,36 @@ component AdvancedScreen inherits VerticalLayout {
                                 checked <=> root.use-public-dns;
                                 toggled => { root.strategy-changed(); }
                             }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Theme.hairline; }
+                    HorizontalLayout {
+                        padding: 14px; padding-left: 16px; padding-right: 16px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text { text: "Gaming optimization (Valorant / blocked Wi-Fi)"; font-size: 15px; color: Theme.ink; }
+                            Text { text: "Fast native split, pauses periodic checks while connected, covers launcher TLS port. Does not bypass IP/UDP-port blocks."; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleSwitch {
+                                checked <=> root.gaming-mode;
+                                toggled => { root.strategy-changed(); }
+                            }
+                        }
+                    }
+                    if root.gaming-mode: Rectangle { height: 1px; background: Theme.hairline; }
+                    if root.gaming-mode: HorizontalLayout {
+                        padding: 14px; padding-left: 16px; padding-right: 16px;
+                        alignment: space-between;
+                        Text { text: "Game TLS port"; font-size: 14px; color: Theme.ink; vertical-alignment: center; }
+                        Segmented3 {
+                            opt0: "5223";
+                            opt1: "2099";
+                            opt2: "8443";
+                            selected <=> root.gaming-port-idx;
+                            changed => { root.strategy-changed(); }
                         }
                     }
                     Rectangle { height: 1px; background: Theme.hairline; }
@@ -1716,6 +1748,8 @@ export component App inherits Window {
     in-out property <bool> max-payload: true;
     in-out property <bool> block-quic: true;
     in-out property <bool> use-public-dns: false;
+    in-out property <bool> gaming-mode: false;
+    in-out property <int> gaming-port-idx: 0;
     in-out property <int> manual-ttl: 0;
 
     // Sites & Logs & About
@@ -1724,7 +1758,7 @@ export component App inherits Window {
     in-out property <[LogRow]> logs: [];
     in-out property <string> log-feedback: "";
     in-out property <bool> diagnostics-running: false;
-    in-out property <string> version-text: "0.4.1";
+    in-out property <string> version-text: "0.4.2";
 
     // Setup
     in-out property <bool> pick-install: true;
@@ -1808,6 +1842,8 @@ export component App inherits Window {
                 max-payload <=> root.max-payload;
                 block-quic <=> root.block-quic;
                 use-public-dns <=> root.use-public-dns;
+                gaming-mode <=> root.gaming-mode;
+                gaming-port-idx <=> root.gaming-port-idx;
                 manual-ttl <=> root.manual-ttl;
                 speed-host: root.speed-host;
                 back => { root.current-page = "settings"; }

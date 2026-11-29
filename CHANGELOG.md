@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.2 (2026-11-29) — Security Fixes, Tray/Elevation Glitches & Gaming Mode
+- **Gaming optimization (Valorant / blocked Wi-Fi):** Added **Gaming optimization** toggle + `Gaming (Low Latency)` preset in **Advanced** (`--native-frag`, `--max-payload`, strictly allowlisted game launcher/chat TLS ports `5223`/`2099`/`8443`, and pausing periodic 90s probes once connected to avoid mid-match jitter).
+- **Updated security fixes & runtime glitches (carried cleanly into v0.4.2):** Restrictive DACL on single-instance mutex + admin-only named-pipe IPC (`BringToFront`), `requireAdministrator` manifest once at launch, `run_event_loop_until_quit` tray close persistence + one-time notification, Settings Task Scheduler autostart sync, legacy non-elevated cleanup, and `%LOCALAPPDATA%\Zeno\app.log` tracing.
+
 ## v0.4.1 (2026-11-29) — Runtime Fix (Elevate Once & Close to Tray)
 - **Elevate once at launch:** Embedded `requireAdministrator` manifest directly in `Zeno.exe` (keeping `Zeno-Setup.exe` `asInvoker`) and removed on-demand self-elevation/relaunch that raced with `SingleInstanceGuard` and exited both processes.
 - **Close to tray:** Replaced `app.run()` with `slint::run_event_loop_until_quit()` after registering the tray icon synchronously, fixed `--minimized` / `start_minimized` startup visibility, paused hidden UI redraws, survived `TaskbarCreated` without duplicate icons, added stale-icon cleanup on startup, added left-click show/hide toggle, added one-time `"Zeno is still running in the tray."` notification with Settings toggle, and synced Settings autostart edits with Task Scheduler.

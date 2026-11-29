@@ -21,9 +21,9 @@ use zeno_win::{
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.4.1";
+const RELEASE_TAG: &str = "v0.4.2";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.4.1/Zeno.exe";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.4.2/Zeno.exe";
 const GOODBYEDPI_ZIP_URL: &str =
     "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.3rc3/goodbyedpi-0.2.3rc3-2.zip";
 const GOODBYEDPI_ZIP_SIZE: u64 = 1_084_060;

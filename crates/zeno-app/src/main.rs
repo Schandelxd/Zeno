@@ -35,7 +35,7 @@ use zeno_win::{
 
 slint::include_modules!();
 
-const APP_VERSION: &str = "0.4.1";
+const APP_VERSION: &str = "0.4.2";
 
 static APP_LOG_PATH: OnceLock<Mutex<PathBuf>> = OnceLock::new();
 
@@ -85,8 +85,9 @@ const EMBEDDED_LICENSE_WD: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/embedded_license_wd.txt"));
 const EMBEDDED_NOTICE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_notice.txt"));
 
-const PRESET_CHOICES: [BypassPreset; 6] = [
+const PRESET_CHOICES: [BypassPreset; 7] = [
     BypassPreset::Standard,
+    BypassPreset::Gaming,
     BypassPreset::FragBySni,
     BypassPreset::Mode9,
     BypassPreset::Mode5,
@@ -97,12 +98,29 @@ const PRESET_CHOICES: [BypassPreset; 6] = [
 fn preset_to_idx(p: BypassPreset) -> i32 {
     match p {
         BypassPreset::Standard => 0,
-        BypassPreset::FragBySni => 1,
-        BypassPreset::Mode9 => 2,
-        BypassPreset::Mode5 => 3,
-        BypassPreset::Mode6 => 4,
-        BypassPreset::PassiveLowTtl(_) => 5,
+        BypassPreset::Gaming => 1,
+        BypassPreset::FragBySni => 2,
+        BypassPreset::Mode9 => 3,
+        BypassPreset::Mode5 => 4,
+        BypassPreset::Mode6 => 5,
+        BypassPreset::PassiveLowTtl(_) => 6,
         _ => 0,
+    }
+}
+
+fn gaming_port_to_idx(port: Option<u16>) -> i32 {
+    match port {
+        Some(2099) => 1,
+        Some(8443) => 2,
+        _ => 0,
+    }
+}
+
+fn idx_to_gaming_port(idx: i32) -> Option<u16> {
+    match idx {
+        1 => Some(2099),
+        2 => Some(8443),
+        _ => Some(5223),
     }
 }
 
@@ -262,18 +280,20 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
     app.set_preset_label(SharedString::from(mgr.strategy.preset.label()));
     app.set_manual_preset_idx(preset_to_idx(mgr.strategy.preset));
     match mgr.strategy.preset {
-        BypassPreset::Standard | BypassPreset::FragBySni => match mgr.strategy.decoy_method {
-            DecoyMethod::WrongChecksum => {
-                app.set_ttl_label(SharedString::from("Auto (checksum)"));
-                app.set_fake_label(SharedString::from("Bad checksum"));
-                app.set_manual_ttl(0);
+        BypassPreset::Standard | BypassPreset::Gaming | BypassPreset::FragBySni => {
+            match mgr.strategy.decoy_method {
+                DecoyMethod::WrongChecksum => {
+                    app.set_ttl_label(SharedString::from("Auto (checksum)"));
+                    app.set_fake_label(SharedString::from("Bad checksum"));
+                    app.set_manual_ttl(0);
+                }
+                DecoyMethod::LowTtl(ttl) => {
+                    app.set_ttl_label(SharedString::from(format!("TTL {ttl}")));
+                    app.set_fake_label(SharedString::from(format!("Bad checksum + TTL {ttl}")));
+                    app.set_manual_ttl(i32::from(ttl));
+                }
             }
-            DecoyMethod::LowTtl(ttl) => {
-                app.set_ttl_label(SharedString::from(format!("TTL {ttl}")));
-                app.set_fake_label(SharedString::from(format!("Bad checksum + TTL {ttl}")));
-                app.set_manual_ttl(i32::from(ttl));
-            }
-        },
+        }
         BypassPreset::Mode9 => {
             app.set_ttl_label(SharedString::from("Preset -9"));
             app.set_fake_label(SharedString::from("Wrong seq + checksum"));
@@ -303,23 +323,29 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
             app.set_fake_label(SharedString::from("GoodbyeDPI -1"));
         }
     }
-    let frag_desc = match mgr.strategy.preset {
-        BypassPreset::FragBySni => "Split right before SNI, reverse order",
-        _ => match mgr.strategy.split_position {
-            SplitPosition::MidSni => "Split right before SNI, reverse order",
-            SplitPosition::Offset(n) => {
-                if n == 2 {
-                    "Split at 2, reverse order"
-                } else {
-                    "Custom split, reverse order"
+    let frag_desc = if mgr.strategy.gaming_mode || mgr.strategy.preset == BypassPreset::Gaming {
+        "Fast native split (gaming / blocked Wi-Fi)"
+    } else {
+        match mgr.strategy.preset {
+            BypassPreset::FragBySni => "Split right before SNI, reverse order",
+            _ => match mgr.strategy.split_position {
+                SplitPosition::MidSni => "Split right before SNI, reverse order",
+                SplitPosition::Offset(n) => {
+                    if n == 2 {
+                        "Split at 2, reverse order"
+                    } else {
+                        "Custom split, reverse order"
+                    }
                 }
-            }
-        },
+            },
+        }
     };
     app.set_frag_label(SharedString::from(frag_desc));
     app.set_active_flags(SharedString::from(format_active_flags(&mgr.strategy)));
     app.set_block_quic(mgr.strategy.block_quic);
     app.set_use_public_dns(mgr.strategy.use_public_dns);
+    app.set_gaming_mode(mgr.strategy.gaming_mode);
+    app.set_gaming_port_idx(gaming_port_to_idx(mgr.strategy.gaming_port));
 }
 
 fn probe_sites_real(sites: &[String], timeout: Duration) -> Vec<HealthCheckResult> {
@@ -479,6 +505,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_max_payload(cfg.strategy.max_payload);
     app.set_block_quic(cfg.strategy.block_quic);
     app.set_use_public_dns(cfg.strategy.use_public_dns);
+    app.set_gaming_mode(cfg.strategy.gaming_mode);
+    app.set_gaming_port_idx(gaming_port_to_idx(cfg.strategy.gaming_port));
     app.set_strategy_mode_idx(if cfg.strategy_auto { 0 } else { 1 });
 
     let app_idx = match cfg.theme {
@@ -1159,9 +1187,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg_b.strategy.max_payload = app.get_max_payload();
             cfg_b.strategy.block_quic = app.get_block_quic();
             cfg_b.strategy.use_public_dns = app.get_use_public_dns();
+            cfg_b.strategy.gaming_mode = app.get_gaming_mode();
+            cfg_b.strategy.gaming_port = if cfg_b.strategy.gaming_mode {
+                idx_to_gaming_port(app.get_gaming_port_idx())
+            } else {
+                None
+            };
+            if cfg_b.strategy_auto && cfg_b.strategy.gaming_mode {
+                cfg_b.strategy.preset = BypassPreset::Gaming;
+            } else if cfg_b.strategy_auto {
+                cfg_b.strategy.preset = BypassPreset::Standard;
+            }
             if !cfg_b.strategy_auto {
                 let p_idx = (app.get_manual_preset_idx() as usize).min(PRESET_CHOICES.len() - 1);
                 cfg_b.strategy.preset = PRESET_CHOICES[p_idx];
+                if cfg_b.strategy.preset == BypassPreset::Gaming && !cfg_b.strategy.gaming_mode {
+                    cfg_b.strategy.gaming_mode = true;
+                    cfg_b.strategy.gaming_port = idx_to_gaming_port(app.get_gaming_port_idx());
+                    app.set_gaming_mode(true);
+                }
                 let ttl_val = app.get_manual_ttl();
                 cfg_b.strategy.decoy_method = if ttl_val <= 0 {
                     DecoyMethod::WrongChecksum
@@ -1232,6 +1276,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.set_max_payload(true);
             app.set_block_quic(true);
             app.set_use_public_dns(false);
+            app.set_gaming_mode(false);
+            app.set_gaming_port_idx(0);
             app.set_manual_ttl(0);
             mgr.borrow_mut().strategy = cfg_b.strategy.clone();
             if be.borrow().is_running() {
@@ -1667,19 +1713,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Periodic health check timer (Sidestep default 90s while On)
+    // Periodic health check timer (Sidestep default 90s while On; paused mid-match in Gaming mode)
     let timer = slint::Timer::default();
     {
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
         let h_rx = Rc::clone(&health_rx);
         let d_run = Rc::clone(&diag_running);
+        let cfg_rc = Rc::clone(&config_rc);
         let interval = Duration::from_secs(cfg.check_interval_secs.max(15));
         timer.start(slint::TimerMode::Repeated, interval, move || {
             if d_run.get()
                 || !be.borrow().is_running()
                 || !be.borrow().is_confirmed()
                 || mgr.borrow().state == AppState::Searching
+                || (cfg_rc.borrow().strategy.gaming_mode && mgr.borrow().state == AppState::On)
             {
                 return;
             }

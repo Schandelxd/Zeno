@@ -64,13 +64,14 @@ jobs:
           "$h_offline  Zeno-Setup-Offline.exe" | Out-File -Encoding ascii "target\release\dist\Zeno-Setup-Offline.exe.sha256"
 
           $notes = @(
-            "Fixes runtime close-to-tray persistence and single-UAC launch in v0.4.1:",
+            "Updated security fixes, runtime glitches, and gaming optimization in v0.4.2:",
             "",
             "- Closing the window now hides Zeno to the system tray (run_event_loop_until_quit) and keeps the bypass running; Quit from the tray cleanly stops goodbyedpi.exe and removes the tray icon. Includes one-time tray close notification with Settings opt-out, left-click show/hide toggle, TaskbarCreated recovery without duplicates, and hidden UI redraw skip.",
             "- Zeno (Zeno.exe) now requests administrator rights once at launch (requireAdministrator manifest), removing the on-demand self-elevation relaunch that raced with SingleInstanceGuard and exited both processes.",
             "- Reworked single-instance handling with a restrictive DACL mutex (Local\\ZenoSingleInstanceMutex), admin-only named-pipe IPC (\\\\.\\pipe\\ZenoSingleInstanceIpc) to bring hidden/running windows forward, cleanup of older non-elevated Zeno.exe processes, and persistent %LOCALAPPDATA%\\Zeno\\app.log tracing.",
+            "- Added Gaming optimization (Valorant / blocked Wi-Fi) in Advanced: uses fast --native-frag, enforces --max-payload, pauses background probes while connected, and supports allowlisted launcher/chat TLS ports (5223 / 2099 / 8443). Pair with Use a public DNS resolver for DNS-blocked Wi-Fi.",
             "",
-            "Remaining unverified here (requires clean Windows 10/11 VMs): interactive UAC prompt/decline acceptance, Desktop/Windows Search shortcut screenshots, explorer.exe restart / Task Manager kill recovery, and cargo deny.",
+            "Remaining unverified here (requires clean Windows 10/11 VMs): interactive UAC prompt/decline acceptance, Desktop/Windows Search shortcut screenshots, explorer.exe restart / Task Manager kill recovery, live Valorant on blocked Wi-Fi, and cargo deny.",
             "",
             "Windows SmartScreen may show a warning for unsigned builds; verify the hash before running.",
             "",
