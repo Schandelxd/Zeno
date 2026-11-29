@@ -5,14 +5,14 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$url = "https://github.com/$Repo/releases/download/$Tag/Zeno.exe"
+$url = "https://github.com/$Repo/releases/download/$Tag/Zeno-Setup.exe"
 Write-Host "Checking $url ..."
 
-$tmp = Join-Path $env:TEMP "zeno-verify-check.exe"
+$tmp = Join-Path $env:TEMP "zeno-setup-verify-check.exe"
 $resp = Invoke-WebRequest -Uri $url -OutFile $tmp -PassThru -MaximumRedirection 5 -UseBasicParsing
 if ($resp.StatusCode -ne 200) {
     Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-    throw "Manifest URL failed: $url returned HTTP $($resp.StatusCode)"
+    throw "Release URL failed: $url returned HTTP $($resp.StatusCode)"
 }
 
 $actualHash = (Get-FileHash $tmp -Algorithm SHA256).Hash

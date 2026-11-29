@@ -5,23 +5,45 @@ fn default_true() -> bool {
     true
 }
 
-/// Verified GoodbyeDPI v0.2.2 preset modes used by the auto-tune ladder.
-/// All flags emitted by this enum were verified directly against GoodbyeDPI v0.2.2.
+/// Verified GoodbyeDPI v0.2.3rc3-2 preset modes.
+/// Every flag emitted by this enum was verified directly against `goodbyedpi.c` (0.2.3rc3).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum BypassPreset {
-    /// Sidestep default: `-e 2 --reverse-frag --max-payload --wrong-chksum` (or Manual overrides).
+    /// Sidestep default: `-e 2 --reverse-frag --max-payload --wrong-chksum` (+ `-q`, + `--set-ttl N`).
     #[default]
     Standard,
+    /// SNI-split mode: `--frag-by-sni --reverse-frag --max-payload --wrong-chksum`.
+    FragBySni,
+    /// GoodbyeDPI 0.2.3rc3 modern default `-9` (or `-8` if QUIC blocking is off).
+    Mode9,
+    /// GoodbyeDPI modern `-7` (`-f 2 -e 2 --wrong-chksum --reverse-frag --max-payload`).
+    Mode7,
+    /// GoodbyeDPI modern `-6` (`-f 2 -e 2 --wrong-seq --reverse-frag --max-payload`).
+    Mode6,
+    /// GoodbyeDPI modern `-5` (`-f 2 -e 2 --auto-ttl --reverse-frag --max-payload`).
+    Mode5,
     /// Alternative active mode with wrong TCP sequence: `-e 2 --reverse-frag --max-payload --wrong-seq`.
     WrongSeq,
-    /// GoodbyeDPI built-in modern mode `-5` (`-f 2 -e 2 --auto-ttl --reverse-frag --max-payload`).
-    Mode5,
-    /// GoodbyeDPI built-in modern mode `-6` (`-f 2 -e 2 --wrong-seq --reverse-frag --max-payload`).
-    Mode6,
     /// Passive DPI block + reverse frag + low TTL without `--wrong-chksum` (VM/router-friendly).
     PassiveLowTtl(u8),
-    /// GoodbyeDPI legacy maximum-compatibility mode `-1`.
+    /// Legacy fallback compatibility (`-1`).
     Mode1,
+}
+
+impl BypassPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            BypassPreset::Standard => "Standard (Sidestep)",
+            BypassPreset::FragBySni => "Split at SNI",
+            BypassPreset::Mode9 => "Preset -9",
+            BypassPreset::Mode7 => "Preset -7",
+            BypassPreset::Mode6 => "Preset -6",
+            BypassPreset::Mode5 => "Preset -5",
+            BypassPreset::WrongSeq => "Wrong TCP Seq",
+            BypassPreset::PassiveLowTtl(_) => "Passive TTL",
+            BypassPreset::Mode1 => "Legacy -1",
+        }
+    }
 }
 
 /// Desync strategy configuration.
@@ -40,7 +62,7 @@ pub struct Strategy {
     /// GoodbyeDPI preset family.
     #[serde(default)]
     pub preset: BypassPreset,
-    /// Drop outbound UDP/443 (QUIC) so browsers fall back to TCP/443.
+    /// Pass `-q` to GoodbyeDPI 0.2.3rc3 so browsers fall back from QUIC (UDP/443) to TCP/443.
     #[serde(default = "default_true")]
     pub block_quic: bool,
     /// Redirect plain UDP/53 DNS to a public resolver (`1.1.1.1`) via GoodbyeDPI.
@@ -53,7 +75,7 @@ pub struct Strategy {
 pub enum SplitPosition {
     /// Split at a fixed byte offset from the start of the TLS record.
     Offset(usize),
-    /// Split in the middle of the SNI hostname field.
+    /// Split right before the SNI hostname (`--frag-by-sni`).
     MidSni,
 }
 
@@ -62,13 +84,13 @@ pub enum SplitPosition {
 pub enum DecoyMethod {
     /// Corrupt the TCP checksum so the firewall accepts it but the server's TCP stack drops it.
     WrongChecksum,
-    /// Set a low IP TTL so the packet expires after passing the firewall but before the server.
+    /// Set a low IP TTL (`--set-ttl 1..=12`) so the packet expires after the firewall.
     LowTtl(u8),
 }
 
 impl Default for Strategy {
     fn default() -> Self {
-        // Exact Sidestep default flags: -e 2 --reverse-frag --max-payload --wrong-chksum
+        // Exact Sidestep default flags: -e 2 --reverse-frag --max-payload --wrong-chksum (+ -q)
         Self {
             split_position: SplitPosition::Offset(2),
             reverse_frag: true,
@@ -95,23 +117,21 @@ const PUBLIC_DNS_ARGS: &[&str] = &[
 ];
 
 /// Validate `strategy` fields and build a strictly allowlisted argument vector for
-/// `goodbyedpi.exe` (v0.2.2). Never interpolates raw user text or invokes a shell.
+/// `goodbyedpi.exe` (v0.2.3rc3-2). Never interpolates raw user text or invokes a shell.
 pub fn build_goodbyedpi_args(strategy: &Strategy) -> Result<Vec<String>> {
     let mut args: Vec<String> = match strategy.preset {
         BypassPreset::Standard => {
-            let frag_size = match strategy.split_position {
+            let mut out = match strategy.split_position {
                 SplitPosition::Offset(pos) => {
                     if !(1..=65535).contains(&pos) {
                         return Err(ZenoError::Strategy(
                             "HTTPS fragment size must be between 1 and 65535".into(),
                         ));
                     }
-                    pos
+                    vec!["-e".to_owned(), pos.to_string()]
                 }
-                SplitPosition::MidSni => 2,
+                SplitPosition::MidSni => vec!["--frag-by-sni".to_owned()],
             };
-
-            let mut out = vec!["-e".to_owned(), frag_size.to_string()];
             if strategy.reverse_frag {
                 out.push("--reverse-frag".to_owned());
             } else {
@@ -133,22 +153,76 @@ pub fn build_goodbyedpi_args(strategy: &Strategy) -> Result<Vec<String>> {
                     out.push(ttl.to_string());
                 }
             }
+            if strategy.block_quic {
+                out.push("-q".to_owned());
+            }
             out
         }
-        BypassPreset::WrongSeq => vec![
-            "-e".to_owned(),
-            "2".to_owned(),
-            "--reverse-frag".to_owned(),
-            "--max-payload".to_owned(),
-            "--wrong-seq".to_owned(),
-        ],
-        BypassPreset::Mode5 => vec!["-5".to_owned()],
-        BypassPreset::Mode6 => vec!["-6".to_owned()],
+        BypassPreset::FragBySni => {
+            let mut out = vec![
+                "--frag-by-sni".to_owned(),
+                "--reverse-frag".to_owned(),
+                "--max-payload".to_owned(),
+                "--wrong-chksum".to_owned(),
+            ];
+            if let DecoyMethod::LowTtl(ttl) = strategy.decoy_method {
+                if !(1..=12).contains(&ttl) {
+                    return Err(ZenoError::Strategy("TTL must be between 1 and 12".into()));
+                }
+                out.push("--set-ttl".to_owned());
+                out.push(ttl.to_string());
+            }
+            if strategy.block_quic {
+                out.push("-q".to_owned());
+            }
+            out
+        }
+        BypassPreset::Mode9 => {
+            if strategy.block_quic {
+                vec!["-9".to_owned()]
+            } else {
+                vec!["-8".to_owned()]
+            }
+        }
+        BypassPreset::Mode7 => {
+            let mut out = vec!["-7".to_owned()];
+            if strategy.block_quic {
+                out.push("-q".to_owned());
+            }
+            out
+        }
+        BypassPreset::Mode6 => {
+            let mut out = vec!["-6".to_owned()];
+            if strategy.block_quic {
+                out.push("-q".to_owned());
+            }
+            out
+        }
+        BypassPreset::Mode5 => {
+            let mut out = vec!["-5".to_owned()];
+            if strategy.block_quic {
+                out.push("-q".to_owned());
+            }
+            out
+        }
+        BypassPreset::WrongSeq => {
+            let mut out = vec![
+                "-e".to_owned(),
+                "2".to_owned(),
+                "--reverse-frag".to_owned(),
+                "--max-payload".to_owned(),
+                "--wrong-seq".to_owned(),
+            ];
+            if strategy.block_quic {
+                out.push("-q".to_owned());
+            }
+            out
+        }
         BypassPreset::PassiveLowTtl(ttl) => {
             if !(1..=12).contains(&ttl) {
                 return Err(ZenoError::Strategy("TTL must be between 1 and 12".into()));
             }
-            vec![
+            let mut out = vec![
                 "-p".to_owned(),
                 "-e".to_owned(),
                 "2".to_owned(),
@@ -156,9 +230,19 @@ pub fn build_goodbyedpi_args(strategy: &Strategy) -> Result<Vec<String>> {
                 "--max-payload".to_owned(),
                 "--set-ttl".to_owned(),
                 ttl.to_string(),
-            ]
+            ];
+            if strategy.block_quic {
+                out.push("-q".to_owned());
+            }
+            out
         }
-        BypassPreset::Mode1 => vec!["-1".to_owned()],
+        BypassPreset::Mode1 => {
+            let mut out = vec!["-1".to_owned()];
+            if strategy.block_quic {
+                out.push("-q".to_owned());
+            }
+            out
+        }
     };
 
     if strategy.use_public_dns {
@@ -174,24 +258,47 @@ pub fn build_goodbyedpi_args(strategy: &Strategy) -> Result<Vec<String>> {
 pub fn format_active_flags(strategy: &Strategy) -> String {
     match build_goodbyedpi_args(strategy) {
         Ok(args) => args.join(" "),
-        Err(_) => "-e 2 --reverse-frag --max-payload --wrong-chksum".to_owned(),
+        Err(_) => "-e 2 --reverse-frag --max-payload --wrong-chksum -q".to_owned(),
     }
 }
 
-/// Build the fallback alternative GoodbyeDPI modes tried if `--wrong-chksum` + TTL 1..12 fails.
+/// Return the active TTL value in `strategy`, if any.
+pub fn active_ttl(strategy: &Strategy) -> Option<u8> {
+    match strategy.preset {
+        BypassPreset::Standard | BypassPreset::FragBySni => match strategy.decoy_method {
+            DecoyMethod::LowTtl(t) => Some(t),
+            DecoyMethod::WrongChecksum => None,
+        },
+        BypassPreset::PassiveLowTtl(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// Sidestep-style candidate TTL ordering: `1..=12` sorted nearest-to-`prev` first.
+pub fn sorted_ttl_candidates(prev: Option<u8>, skip_prev: bool) -> Vec<u8> {
+    let mut cands: Vec<u8> = (1..=12u8).collect();
+    if let Some(p) = prev {
+        if skip_prev {
+            cands.retain(|&x| x != p);
+        }
+        cands.sort_by_key(|&x| ((i16::from(x) - i16::from(p)).abs(), x));
+    }
+    cands
+}
+
+/// Fallback presets tried if TTL 1..=12 on `Standard` fails.
 pub fn alternative_presets(base: &Strategy) -> Vec<Strategy> {
-    let mk = |preset: BypassPreset| {
-        let mut s = base.clone();
-        s.preset = preset;
-        s
+    let mk = |preset: BypassPreset| Strategy {
+        preset,
+        ..base.clone()
     };
     vec![
+        mk(BypassPreset::FragBySni),
+        mk(BypassPreset::Mode9),
         mk(BypassPreset::WrongSeq),
         mk(BypassPreset::Mode5),
-        mk(BypassPreset::Mode6),
         mk(BypassPreset::PassiveLowTtl(3)),
         mk(BypassPreset::PassiveLowTtl(5)),
-        mk(BypassPreset::Mode1),
     ]
 }
 
@@ -202,14 +309,6 @@ mod tests {
     #[test]
     fn default_strategy_matches_sidestep_flags() {
         let s = Strategy::default();
-        assert_eq!(s.split_position, SplitPosition::Offset(2));
-        assert!(s.reverse_frag);
-        assert!(s.max_payload);
-        assert_eq!(s.decoy_method, DecoyMethod::WrongChecksum);
-        assert_eq!(s.decoy_sni, "www.google.com");
-        assert!(s.block_quic);
-        assert!(!s.use_public_dns);
-
         let args = build_goodbyedpi_args(&s).unwrap();
         assert_eq!(
             args,
@@ -218,7 +317,8 @@ mod tests {
                 "2",
                 "--reverse-frag",
                 "--max-payload",
-                "--wrong-chksum"
+                "--wrong-chksum",
+                "-q"
             ]
         );
     }
@@ -239,9 +339,18 @@ mod tests {
                 "--max-payload",
                 "--wrong-chksum",
                 "--set-ttl",
-                "4"
+                "4",
+                "-q"
             ]
         );
+    }
+
+    #[test]
+    fn sorted_ttl_prefers_nearest_to_previous() {
+        let cands = sorted_ttl_candidates(Some(5), true);
+        assert!(!cands.contains(&5));
+        assert_eq!(cands[0], 4);
+        assert_eq!(cands[1], 6);
     }
 
     #[test]

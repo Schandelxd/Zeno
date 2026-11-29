@@ -1,5 +1,5 @@
 //! Windows GoodbyeDPI + WinDivert backend, security/ACL helpers, setup/uninstall,
-//! real WinHTTP HTTPS diagnostics, and system tray integration.
+//! Sidestep-compatible TLS probe + WinHTTP diagnostics, and system tray integration.
 //!
 //! # Safety
 //! All `unsafe` FFI code is isolated in [`backend`], [`driver`], [`ffi`], [`network`],
@@ -18,9 +18,10 @@ pub mod tray;
 pub mod window;
 
 pub use backend::{GoodbyeDpiBackend, KillOnCloseJob, kill_stale_goodbyedpi};
+pub use driver::ensure_embedded_vendor_files;
 pub use error::WinError;
 pub use network::{
-    check_dns_for_host, check_poisoned_ip, current_utc_iso, diagnose_site, probe_site_https,
+    check_dns_for_host, check_poisoned_ip, current_utc_iso, diagnose_site, probe_site_sidestep,
     probe_sites_https_parallel, windows_os_summary,
 };
 pub use security::{SingleInstanceGuard, is_safe_install_path, is_user_admin, relaunch_elevated};

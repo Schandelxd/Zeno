@@ -1,4 +1,5 @@
 /target
+/vendor/*.exe
 /vendor/*.dll
 /vendor/*.sys
 *.pdb

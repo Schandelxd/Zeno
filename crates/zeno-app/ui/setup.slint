@@ -170,7 +170,7 @@ export component SetupApp inherits Window {
                             padding: 12px;
                             spacing: 8px;
                             Text {
-                                text: "Zeno is licensed under the MIT License.\n\nThird-Party Notices:\n• GoodbyeDPI 0.2.2 — Apache License 2.0 (ValdikSS)\n• WinDivert (WinDivert1.4) — GNU LGPLv3 (basil00)\n• Slint UI Toolkit — Royalty-free / GPLv3\n• Inter Font / Segoe UI — SIL OFL / System\n\nZeno is not a VPN. It does not encrypt traffic, hide destination IP addresses, or bypass IP-level blocks. Use only where lawful.";
+                                text: "Zeno is licensed under the MIT License.\n\nThird-Party Notices:\n• GoodbyeDPI 0.2.3rc3 — Apache License 2.0 (ValdikSS)\n• WinDivert 2.2 — GNU LGPLv3 (basil00)\n• Slint UI Toolkit — Royalty-free / GPLv3\n• Inter Font / Segoe UI — SIL OFL / System\n\nZeno is not a VPN. It does not encrypt traffic, hide destination IP addresses, or bypass IP-level blocks. Use only where lawful.";
                                 font-size: 12px;
                                 color: Theme.ink;
                                 wrap: word-wrap;
@@ -356,25 +356,6 @@ export component SetupApp inherits Window {
                     font-size: 11px;
                     color: Theme.muted;
                     wrap: word-wrap;
-                }
-                if root.can-use-offline: VerticalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: "Offline installer: github.com/Schandelxd/Zeno/releases/latest (Zeno-Setup-Offline.exe)";
-                        font-size: 11px;
-                        color: Theme.muted;
-                        wrap: word-wrap;
-                    }
-                    Rectangle {
-                        height: 34px;
-                        width: 210px;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Theme.hairline;
-                        background: off-ta.has-hover ? Theme.hover : Theme.surface;
-                        Text { text: "Use the offline installer…"; font-size: 13px; color: Theme.ink; horizontal-alignment: center; vertical-alignment: center; }
-                        off-ta := TouchArea { clicked => { root.offline-package-clicked(); } mouse-cursor: pointer; }
-                    }
                 }
             }
         }

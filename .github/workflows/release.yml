@@ -18,25 +18,25 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
 
-      - name: Download & verify GoodbyeDPI 0.2.2 (x86_64) + WinDivert
+      - name: Download & verify GoodbyeDPI 0.2.3rc3-2 (x86_64) + WinDivert
         run: |
-          $zip = "$env:TEMP\goodbyedpi-0.2.2.zip"
-          Invoke-WebRequest -Uri "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.2/goodbyedpi-0.2.2.zip" -OutFile $zip
+          $zip = "$env:TEMP\goodbyedpi-0.2.3rc3-2.zip"
+          Invoke-WebRequest -Uri "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.3rc3/goodbyedpi-0.2.3rc3-2.zip" -OutFile $zip
           $h = (Get-FileHash $zip -Algorithm SHA256).Hash
-          if ($h -ne "00A2F8B99CD817F8C7FC4C449033015F039D18AF213DE78CB66BF202277C0628") { throw "GoodbyeDPI zip hash mismatch: $h" }
-          Expand-Archive -Path $zip -DestinationPath "$env:TEMP\gdpi022" -Force
-          Copy-Item "$env:TEMP\gdpi022\goodbyedpi-0.2.2\x86_64\goodbyedpi.exe" "vendor\goodbyedpi.exe" -Force
-          Copy-Item "$env:TEMP\gdpi022\goodbyedpi-0.2.2\x86_64\WinDivert.dll" "vendor\WinDivert.dll" -Force
-          Copy-Item "$env:TEMP\gdpi022\goodbyedpi-0.2.2\x86_64\WinDivert64.sys" "vendor\WinDivert64.sys" -Force
-          Copy-Item "$env:TEMP\gdpi022\goodbyedpi-0.2.2\licenses\LICENSE-goodbyedpi.txt" "vendor\LICENSE-GoodbyeDPI.txt" -Force
-          Copy-Item "$env:TEMP\gdpi022\goodbyedpi-0.2.2\licenses\LICENSE-windivert.txt" "vendor\LICENSE-WinDivert.txt" -Force
+          if ($h -ne "37F96B32D050DADCC930A639EBA68E1CCD57ED5C04A5F77DFCA908F01905A4C5") { throw "GoodbyeDPI zip hash mismatch: $h" }
+          Expand-Archive -Path $zip -DestinationPath "$env:TEMP\gdpi023" -Force
+          Copy-Item "$env:TEMP\gdpi023\goodbyedpi-0.2.3rc3-2\x86_64\goodbyedpi.exe" "vendor\goodbyedpi.exe" -Force
+          Copy-Item "$env:TEMP\gdpi023\goodbyedpi-0.2.3rc3-2\x86_64\WinDivert.dll" "vendor\WinDivert.dll" -Force
+          Copy-Item "$env:TEMP\gdpi023\goodbyedpi-0.2.3rc3-2\x86_64\WinDivert64.sys" "vendor\WinDivert64.sys" -Force
+          Copy-Item "$env:TEMP\gdpi023\goodbyedpi-0.2.3rc3-2\licenses\LICENSE-goodbyedpi.txt" "vendor\LICENSE-GoodbyeDPI.txt" -Force
+          Copy-Item "$env:TEMP\gdpi023\goodbyedpi-0.2.3rc3-2\licenses\LICENSE-windivert.txt" "vendor\LICENSE-WinDivert.txt" -Force
 
           $h_gdpi = (Get-FileHash "vendor\goodbyedpi.exe" -Algorithm SHA256).Hash
           $h_dll = (Get-FileHash "vendor\WinDivert.dll" -Algorithm SHA256).Hash
           $h_sys = (Get-FileHash "vendor\WinDivert64.sys" -Algorithm SHA256).Hash
-          if ($h_gdpi -ne "331AC6C1D22BA5A0A217F3F27D0D823051869CAFC8B8EF7F2002FA2ACCEBC74E") { throw "goodbyedpi.exe hash mismatch: $h_gdpi" }
-          if ($h_dll -ne "A97859785A2DF1D4462E7D48D33CCBD89FEDD40DAC4970F4AFD89E63F59EE1EC") { throw "WinDivert.dll hash mismatch: $h_dll" }
-          if ($h_sys -ne "53AB28EC00BE6E6F8AEFA9EE76FC2735E94D7F3F9DBC06EB2B7AC8CD3084A6AF") { throw "WinDivert64.sys hash mismatch: $h_sys" }
+          if ($h_gdpi -ne "8D412B094BB9C137FF25BA9A794D1122ECC84BB776DEBFF6C249723A13CC31CD") { throw "goodbyedpi.exe hash mismatch: $h_gdpi" }
+          if ($h_dll -ne "6110BFA44667405179C3E15E12AF1B62037E447ED59B054B19042032995E6C7E") { throw "WinDivert.dll hash mismatch: $h_dll" }
+          if ($h_sys -ne "E69B5BA3F0CD6CFB2983E442636E7F0B342B61B15264B0328317D4559C82CF50") { throw "WinDivert64.sys hash mismatch: $h_sys" }
 
       - name: Format, Clippy & Test
         run: |
@@ -44,7 +44,7 @@ jobs:
           cargo clippy --all-targets --all-features -- -D warnings
           cargo test --workspace --locked
 
-      - name: Build Release Binaries
+      - name: Build Self-Contained Zeno-Setup.exe
         run: |
           New-Item -ItemType Directory -Force -Path "target\release\dist" | Out-Null
           cargo build --release --locked -p zeno-app --bin zeno
@@ -52,19 +52,13 @@ jobs:
           Copy-Item $zeno "target\release\dist\Zeno.exe" -Force
           $env:ZENO_PAYLOAD_SHA256 = (Get-FileHash "target\release\dist\Zeno.exe" -Algorithm SHA256).Hash
           $env:ZENO_PAYLOAD_SIZE = (Get-Item "target\release\dist\Zeno.exe").Length.ToString()
+          $env:ZENO_EMBED_EXE = (Resolve-Path "target\release\dist\Zeno.exe").Path
 
-          Remove-Item Env:ZENO_EMBED_EXE -ErrorAction SilentlyContinue
           cargo build --release --locked -p zeno-app --bin zeno-setup
           Copy-Item "target\release\zeno-setup.exe" "target\release\dist\Zeno-Setup.exe" -Force
 
-          $env:ZENO_EMBED_EXE = (Resolve-Path "target\release\dist\Zeno.exe").Path
-          cargo build --release --locked -p zeno-app --bin zeno-setup
-          Copy-Item "target\release\zeno-setup.exe" "target\release\dist\Zeno-Setup-Offline.exe" -Force
-
-          foreach ($f in @("Zeno-Setup.exe","Zeno-Setup-Offline.exe","Zeno.exe")) {
-            $h = (Get-FileHash "target\release\dist\$f" -Algorithm SHA256).Hash
-            "$h  $f" | Out-File -Encoding ascii "target\release\dist\$f.sha256"
-          }
+          $h = (Get-FileHash "target\release\dist\Zeno-Setup.exe" -Algorithm SHA256).Hash
+          "$h  Zeno-Setup.exe" | Out-File -Encoding ascii "target\release\dist\Zeno-Setup.exe.sha256"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -72,7 +66,3 @@ jobs:
           files: |
             target/release/dist/Zeno-Setup.exe
             target/release/dist/Zeno-Setup.exe.sha256
-            target/release/dist/Zeno-Setup-Offline.exe
-            target/release/dist/Zeno-Setup-Offline.exe.sha256
-            target/release/dist/Zeno.exe
-            target/release/dist/Zeno.exe.sha256

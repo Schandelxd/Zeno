@@ -20,14 +20,14 @@ use zeno_win::{
 
 slint::include_modules!();
 
-const RELEASE_TAG: &str = "v0.3.0";
+const RELEASE_TAG: &str = "v0.4.0";
 const PAYLOAD_EXE_URL: &str =
-    "https://github.com/Schandelxd/Zeno/releases/download/v0.3.0/Zeno.exe";
+    "https://github.com/Schandelxd/Zeno/releases/download/v0.4.0/Zeno.exe";
 const GOODBYEDPI_ZIP_URL: &str =
-    "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.2/goodbyedpi-0.2.2.zip";
-const GOODBYEDPI_ZIP_SIZE: u64 = 635_551;
+    "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.3rc3/goodbyedpi-0.2.3rc3-2.zip";
+const GOODBYEDPI_ZIP_SIZE: u64 = 1_084_060;
 const GOODBYEDPI_ZIP_SHA256: &str =
-    "00A2F8B99CD817F8C7FC4C449033015F039D18AF213DE78CB66BF202277C0628";
+    "37F96B32D050DADCC930A639EBA68E1CCD57ED5C04A5F77DFCA908F01905A4C5";
 
 fn setup_log_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -51,7 +51,7 @@ fn log_setup(msg: &str) {
 }
 const MIN_REQUIRED_BYTES: u64 = 25 * 1024 * 1024;
 
-// Build-time manifest hashes and embedded payloads
+// Build-time manifest hashes and embedded self-contained payloads
 const PINNED_EXE_SHA256: Option<&str> = option_env!("ZENO_PAYLOAD_SHA256");
 const PINNED_EXE_SIZE: Option<&str> = option_env!("ZENO_PAYLOAD_SIZE");
 const EMBEDDED_ZENO_EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_zeno.bin"));
@@ -121,7 +121,6 @@ struct SetupParams {
     autostart: bool,
     tray_on_close: bool,
     firewall_rule: bool,
-    offline_zip: Option<PathBuf>,
 }
 
 fn run_install_worker(
@@ -129,7 +128,6 @@ fn run_install_worker(
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(&str, &str, i32),
 ) -> Result<PathBuf, (i32, String)> {
-    // Stop any running GoodbyeDPI / WinDivert service before replacing files
     kill_stale_goodbyedpi();
     stop_windivert_service();
 
@@ -158,115 +156,98 @@ fn run_install_worker(
         let _ = std::fs::write(&staged_notice, EMBEDDED_NOTICE);
     }
 
-    if let Some(ref zip_path) = params.offline_zip {
-        log_setup(&format!(
-            "Extracting offline package: {}",
-            zip_path.display()
-        ));
-        on_progress(
-            "Extracting offline package…",
-            &zip_path.to_string_lossy(),
-            35,
-        );
-        extract_offline_payload(zip_path, &staging)
-            .map_err(|e| (3, friendly_download_error(&e.to_string())))?;
+    if !EMBEDDED_ZENO_EXE.is_empty() {
+        log_setup("Using embedded Zeno.exe payload");
+        on_progress("Extracting Zeno…", "Self-contained verified package", 35);
+        std::fs::write(&staged_exe, EMBEDDED_ZENO_EXE).map_err(|e| (4, e.to_string()))?;
     } else {
-        if !EMBEDDED_ZENO_EXE.is_empty() {
-            log_setup("Using embedded Zeno.exe payload");
-            on_progress("Extracting Zeno…", "Self-contained verified payload", 35);
-            std::fs::write(&staged_exe, EMBEDDED_ZENO_EXE).map_err(|e| (4, e.to_string()))?;
-        } else {
-            on_progress("Downloading Zeno…", "", 20);
-            match download_file_winhttp(
-                PAYLOAD_EXE_URL,
-                &staged_exe,
-                expected_sz,
-                &cancel,
-                |done, total, speed| {
-                    let mb_done = done as f64 / (1024.0 * 1024.0);
-                    let mb_tot = total as f64 / (1024.0 * 1024.0);
-                    let kb_s = speed / 1024;
-                    let pct = (done * 45)
-                        .checked_div(total)
-                        .map(|p| 20 + p as i32)
-                        .unwrap_or(40);
-                    on_progress(
-                        "Downloading Zeno…",
-                        &format!("{mb_done:.1} / {mb_tot:.1} MB ({kb_s} KB/s)"),
-                        pct.clamp(20, 65),
-                    );
-                },
-            ) {
-                Ok(code) => log_setup(&format!("GET {PAYLOAD_EXE_URL} -> HTTP {code}")),
-                Err(e) => {
-                    log_setup(&format!("GET {PAYLOAD_EXE_URL} -> ERROR: {e}"));
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err((3, friendly_download_error(&e.to_string())));
-                }
+        on_progress("Downloading Zeno…", "", 20);
+        match download_file_winhttp(
+            PAYLOAD_EXE_URL,
+            &staged_exe,
+            expected_sz,
+            &cancel,
+            |done, total, speed| {
+                let mb_done = done as f64 / (1024.0 * 1024.0);
+                let mb_tot = total as f64 / (1024.0 * 1024.0);
+                let kb_s = speed / 1024;
+                let pct = (done * 45)
+                    .checked_div(total)
+                    .map(|p| 20 + p as i32)
+                    .unwrap_or(40);
+                on_progress(
+                    "Downloading Zeno…",
+                    &format!("{mb_done:.1} / {mb_tot:.1} MB ({kb_s} KB/s)"),
+                    pct.clamp(20, 65),
+                );
+            },
+        ) {
+            Ok(code) => log_setup(&format!("GET {PAYLOAD_EXE_URL} -> HTTP {code}")),
+            Err(e) => {
+                log_setup(&format!("GET {PAYLOAD_EXE_URL} -> ERROR: {e}"));
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err((3, friendly_download_error(&e.to_string())));
             }
         }
+    }
 
-        // Vendor binaries: use embedded bytes if all 3 are present, else download official GoodbyeDPI 0.2.2 zip
-        if !EMBEDDED_GOODBYEDPI_EXE.is_empty()
-            && !EMBEDDED_WINDIVERT_DLL.is_empty()
-            && !EMBEDDED_WINDIVERT_SYS.is_empty()
-        {
-            on_progress("Extracting GoodbyeDPI & WinDivert…", "", 70);
-            std::fs::write(&staged_gdpi, EMBEDDED_GOODBYEDPI_EXE)
-                .map_err(|e| (4, e.to_string()))?;
-            std::fs::write(&staged_dll, EMBEDDED_WINDIVERT_DLL).map_err(|e| (4, e.to_string()))?;
-            std::fs::write(&staged_sys, EMBEDDED_WINDIVERT_SYS).map_err(|e| (4, e.to_string()))?;
-        } else {
-            on_progress("Downloading GoodbyeDPI 0.2.2…", "", 70);
-            let gdpi_zip = staging.join("goodbyedpi-0.2.2.zip");
-            match download_file_winhttp(
-                GOODBYEDPI_ZIP_URL,
-                &gdpi_zip,
-                GOODBYEDPI_ZIP_SIZE,
-                &cancel,
-                |_, _, _| {},
-            ) {
-                Ok(code) => log_setup(&format!("GET {GOODBYEDPI_ZIP_URL} -> HTTP {code}")),
-                Err(e) => {
-                    log_setup(&format!("GET {GOODBYEDPI_ZIP_URL} -> ERROR: {e}"));
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err((3, friendly_download_error(&e.to_string())));
-                }
-            }
-            if let Err(e) =
-                verify_manifest_file(&gdpi_zip, GOODBYEDPI_ZIP_SIZE, GOODBYEDPI_ZIP_SHA256)
-            {
-                log_setup(&format!("Verify GoodbyeDPI zip failed: {e}"));
+    if !EMBEDDED_GOODBYEDPI_EXE.is_empty()
+        && !EMBEDDED_WINDIVERT_DLL.is_empty()
+        && !EMBEDDED_WINDIVERT_SYS.is_empty()
+    {
+        on_progress("Extracting GoodbyeDPI & WinDivert…", "", 70);
+        std::fs::write(&staged_gdpi, EMBEDDED_GOODBYEDPI_EXE).map_err(|e| (4, e.to_string()))?;
+        std::fs::write(&staged_dll, EMBEDDED_WINDIVERT_DLL).map_err(|e| (4, e.to_string()))?;
+        std::fs::write(&staged_sys, EMBEDDED_WINDIVERT_SYS).map_err(|e| (4, e.to_string()))?;
+    } else {
+        on_progress("Downloading GoodbyeDPI 0.2.3rc3…", "", 70);
+        let gdpi_zip = staging.join("goodbyedpi-0.2.3rc3-2.zip");
+        match download_file_winhttp(
+            GOODBYEDPI_ZIP_URL,
+            &gdpi_zip,
+            GOODBYEDPI_ZIP_SIZE,
+            &cancel,
+            |_, _, _| {},
+        ) {
+            Ok(code) => log_setup(&format!("GET {GOODBYEDPI_ZIP_URL} -> HTTP {code}")),
+            Err(e) => {
+                log_setup(&format!("GET {GOODBYEDPI_ZIP_URL} -> ERROR: {e}"));
                 let _ = std::fs::remove_dir_all(&staging);
-                return Err((
-                    3,
-                    "The file didn't match the expected checksum, nothing was installed".into(),
-                ));
+                return Err((3, friendly_download_error(&e.to_string())));
             }
-            let gdpi_extract = staging.join("gdpi_extract");
-            if let Err(e) = extract_offline_payload(&gdpi_zip, &gdpi_extract) {
-                log_setup(&format!("Extract GoodbyeDPI zip failed: {e}"));
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err((
-                    4,
-                    "Windows Security blocked GoodbyeDPI or WinDivert files. Review Protection history in Windows Security, then click Retry.".into(),
-                ));
-            }
-            let x64 = gdpi_extract.join("goodbyedpi-0.2.2").join("x86_64");
-            let lics = gdpi_extract.join("goodbyedpi-0.2.2").join("licenses");
-            if std::fs::copy(x64.join("goodbyedpi.exe"), &staged_gdpi).is_err()
-                || std::fs::copy(x64.join("WinDivert.dll"), &staged_dll).is_err()
-                || std::fs::copy(x64.join("WinDivert64.sys"), &staged_sys).is_err()
-            {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err((
-                    4,
-                    "Windows Security blocked goodbyedpi.exe or WinDivert64.sys. Review Protection history in Windows Security, then click Retry.".into(),
-                ));
-            }
-            let _ = std::fs::copy(lics.join("LICENSE-goodbyedpi.txt"), &staged_lic_gdpi);
-            let _ = std::fs::copy(lics.join("LICENSE-windivert.txt"), &staged_lic_wd);
         }
+        if let Err(e) = verify_manifest_file(&gdpi_zip, GOODBYEDPI_ZIP_SIZE, GOODBYEDPI_ZIP_SHA256)
+        {
+            log_setup(&format!("Verify GoodbyeDPI zip failed: {e}"));
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err((
+                3,
+                "The file didn't match the expected checksum, nothing was installed".into(),
+            ));
+        }
+        let gdpi_extract = staging.join("gdpi_extract");
+        if let Err(e) = extract_offline_payload(&gdpi_zip, &gdpi_extract) {
+            log_setup(&format!("Extract GoodbyeDPI zip failed: {e}"));
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err((
+                4,
+                "Windows Security blocked GoodbyeDPI or WinDivert files. Review Protection history in Windows Security, then click Retry.".into(),
+            ));
+        }
+        let x64 = gdpi_extract.join("goodbyedpi-0.2.3rc3-2").join("x86_64");
+        let lics = gdpi_extract.join("goodbyedpi-0.2.3rc3-2").join("licenses");
+        if std::fs::copy(x64.join("goodbyedpi.exe"), &staged_gdpi).is_err()
+            || std::fs::copy(x64.join("WinDivert.dll"), &staged_dll).is_err()
+            || std::fs::copy(x64.join("WinDivert64.sys"), &staged_sys).is_err()
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err((
+                4,
+                "Windows Security blocked goodbyedpi.exe or WinDivert64.sys. Review Protection history in Windows Security, then click Retry.".into(),
+            ));
+        }
+        let _ = std::fs::copy(lics.join("LICENSE-goodbyedpi.txt"), &staged_lic_gdpi);
+        let _ = std::fs::copy(lics.join("LICENSE-windivert.txt"), &staged_lic_wd);
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -283,8 +264,7 @@ fn run_install_worker(
         let _ = std::fs::remove_dir_all(&staging);
         return Err((
             3,
-            "Required GoodbyeDPI / WinDivert binaries are missing from payload; nothing was installed."
-                .into(),
+            "Required GoodbyeDPI / WinDivert binaries are missing; nothing was installed.".into(),
         ));
     }
     if verify_manifest_file(&staged_gdpi, 0, EXPECTED_GOODBYEDPI_SHA256).is_err()
@@ -379,7 +359,6 @@ fn run_install_worker(
         dest_exe
     };
 
-    // Post-install verification: confirm every installed binary exists and matches its pinned hash
     on_progress("Verifying installed files…", "", 95);
     let dst_vendor = params.target_dir.join("vendor");
     let installed_gdpi = dst_vendor.join("goodbyedpi.exe");
@@ -419,7 +398,6 @@ fn parse_elevated_resume() -> Option<SetupParams> {
             autostart: false,
             tray_on_close: true,
             firewall_rule: true,
-            offline_zip: None,
         });
     }
     if !args.iter().any(|a| a == "--run-install") {
@@ -438,7 +416,6 @@ fn parse_elevated_resume() -> Option<SetupParams> {
         autostart: args.iter().any(|a| a == "--autostart"),
         tray_on_close: args.iter().any(|a| a == "--tray"),
         firewall_rule: args.iter().any(|a| a == "--firewall"),
-        offline_zip: None,
     })
 }
 
@@ -471,11 +448,6 @@ fn try_silent_mode() -> Option<i32> {
         return Some(2);
     }
 
-    let local_zip = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("Zeno-Payload.zip")))
-        .filter(|p| p.exists());
-
     let params = SetupParams {
         pick_install: !portable,
         target_dir: target,
@@ -484,7 +456,6 @@ fn try_silent_mode() -> Option<i32> {
         autostart: false,
         tray_on_close: true,
         firewall_rule: !portable,
-        offline_zip: local_zip,
     };
     let cancel = Arc::new(AtomicBool::new(false));
     match run_install_worker(params, cancel, |_, _, _| {}) {
@@ -512,7 +483,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_is_upgrade(upg0);
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let installed_exe_rc = std::rc::Rc::new(std::cell::RefCell::new(None::<PathBuf>));
 
     {
         let app_weak = app.as_weak();
@@ -556,8 +526,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start_install = {
         let app_weak = app.as_weak();
         let cancel = Arc::clone(&cancel_flag);
-        let exe_cell = std::rc::Rc::clone(&installed_exe_rc);
-        move |offline_zip: Option<PathBuf>| {
+        move || {
             let Some(a) = app_weak.upgrade() else { return };
             if a.get_pick_install() && !is_user_admin() {
                 let mut args = format!(
@@ -588,7 +557,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         a.set_error_text(SharedString::from(
                             "Administrator permission was declined. Choose Portable or click Retry.",
                         ));
-                        a.set_can_use_offline(false);
                         a.set_step(8);
                         return;
                     }
@@ -609,12 +577,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 autostart: a.get_opt_autostart(),
                 tray_on_close: a.get_opt_tray(),
                 firewall_rule: a.get_opt_firewall(),
-                offline_zip,
             };
 
             let aw = a.as_weak();
             let cancel_c = Arc::clone(&cancel);
-            let _ = exe_cell;
             std::thread::spawn(move || {
                 let res = run_install_worker(params, cancel_c, |step_s, det_s, pct| {
                     let s1 = step_s.to_owned();
@@ -635,12 +601,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ok(_exe) => {
                                 ui.set_step(7);
                             }
-                            Err((code, msg)) => {
+                            Err((_, msg)) => {
                                 ui.set_error_text(SharedString::from(msg));
                                 ui.set_log_path_text(SharedString::from(
                                     setup_log_path().to_string_lossy().as_ref(),
                                 ));
-                                ui.set_can_use_offline(code == 3);
                                 ui.set_step(8);
                             }
                         }
@@ -658,7 +623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cur = a.get_step();
             match cur {
                 3 if !a.get_pick_install() => a.set_step(5),
-                5 => start_fn(None),
+                5 => start_fn(),
                 _ => a.set_step(cur + 1),
             }
         });
@@ -667,27 +632,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let start_fn = start_install.clone();
         app.on_retry_clicked(move || {
-            start_fn(None);
+            start_fn();
         });
     }
 
-    {
-        let app_weak = app.as_weak();
-        let start_fn = start_install.clone();
-        app.on_offline_package_clicked(move || {
-            let candidate = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("Zeno-Payload.zip")))
-                .filter(|p| p.exists());
-            if let Some(zip) = candidate {
-                start_fn(Some(zip));
-            } else if let Some(a) = app_weak.upgrade() {
-                a.set_error_text(SharedString::from(
-                    "Place Zeno-Payload.zip next to Zeno-Setup.exe and try again.",
-                ));
-            }
-        });
-    }
+    app.on_offline_package_clicked(move || {});
 
     {
         let app_weak = app.as_weak();
@@ -724,7 +673,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.set_opt_start_menu(resume.start_menu);
         app.set_opt_autostart(resume.autostart);
         app.set_opt_tray(resume.tray_on_close);
-        start_install(None);
+        start_install();
     }
 
     app.run()?;

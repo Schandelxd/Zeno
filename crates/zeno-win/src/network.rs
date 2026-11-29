@@ -1,10 +1,12 @@
 #![allow(unsafe_code)]
 
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeno_core::config::validate_hostname;
 use zeno_core::health::{
     DnsCheckStatus, HealthCheckResult, HealthStatus, SiteDiagnostic, StepOutcome,
+    build_sidestep_client_hello,
 };
 
 /// Inspect an IP address for common DNS-poisoning sinkholes or non-routable bogon ranges.
@@ -43,7 +45,8 @@ pub fn check_poisoned_ip(ip: IpAddr) -> Option<&'static str> {
     }
 }
 
-/// Resolve `host` using the OS resolver and verify none of the answers are sinkhole/bogon IPs.
+/// Resolve `host` using the OS resolver (preferring IPv4 first, matching Sidestep's probe)
+/// and verify none of the answers are sinkhole/bogon IPs.
 pub fn check_dns_for_host(host: &str) -> (DnsCheckStatus, Vec<SocketAddr>) {
     let Ok(clean) = validate_hostname(host) else {
         return (
@@ -57,7 +60,9 @@ pub fn check_dns_for_host(host: &str) -> (DnsCheckStatus, Vec<SocketAddr>) {
             Vec::new(),
         );
     };
-    let addrs: Vec<SocketAddr> = iter.collect();
+    let mut addrs: Vec<SocketAddr> = iter.collect();
+    // Prefer IPv4 addresses first (matches Sidestep's `filter(|a| a.is_ipv4())`)
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
     if addrs.is_empty() {
         return (
             DnsCheckStatus::Failed("OS DNS returned zero addresses".into()),
@@ -81,7 +86,7 @@ pub fn check_dns_for_host(host: &str) -> (DnsCheckStatus, Vec<SocketAddr>) {
     (DnsCheckStatus::Ok(ip_strings), addrs)
 }
 
-/// User-triggered diagnostics check: asks 1.1.1.1:53 (UDP) if it has an A record when OS DNS failed.
+/// User-triggered diagnostics helper: checks if `1.1.1.1:53` resolves `host` when OS DNS failed.
 fn probe_public_dns_has_a_record(host: &str, timeout: Duration) -> bool {
     let mut pkt = vec![
         0x5A, 0x4E, // Transaction ID
@@ -99,8 +104,8 @@ fn probe_public_dns_has_a_record(host: &str, timeout: Duration) -> bool {
         pkt.push(bytes.len() as u8);
         pkt.extend_from_slice(bytes);
     }
-    pkt.push(0x00); // root label
-    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+    pkt.push(0x00);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
 
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
         return false;
@@ -115,11 +120,107 @@ fn probe_public_dns_has_a_record(host: &str, timeout: Duration) -> bool {
     let Ok((n, _)) = sock.recv_from(&mut resp) else {
         return false;
     };
-    if n < 12 {
-        return false;
+    n >= 12 && u16::from_be_bytes([resp[6], resp[7]]) > 0
+}
+
+/// Sidestep-identical block detector: opens a fresh TCP connection to `<host>:443` with
+/// `TCP_NODELAY`, sends a full TLS 1.3 ClientHello carrying `host`'s SNI (so `goodbyedpi.exe`
+/// intercepts it on the exact wire path browsers use), and checks for a TLS reply.
+///
+/// - `0x16` (ServerHello) / `0x15` (TLS Alert) -> `Passed`
+/// - `0` bytes / RST / Aborted / TimedOut -> `Blocked`
+/// - DNS or TCP connect failed -> `Unreachable`
+pub fn probe_site_sidestep(site: &str, timeout: Duration) -> HealthCheckResult {
+    let (dns, addrs) = check_dns_for_host(site);
+    if !matches!(dns, DnsCheckStatus::Ok(_)) {
+        return HealthCheckResult {
+            site: site.to_owned(),
+            status: HealthStatus::Unreachable,
+            latency_ms: None,
+        };
     }
-    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
-    ancount > 0
+
+    // Prefer IPv4 like Sidestep (`addrs.iter().find(|a| a.is_ipv4())`)
+    let Some(addr) = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+    else {
+        return HealthCheckResult {
+            site: site.to_owned(),
+            status: HealthStatus::Unreachable,
+            latency_ms: None,
+        };
+    };
+
+    let start = Instant::now();
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, timeout) else {
+        return HealthCheckResult {
+            site: site.to_owned(),
+            status: HealthStatus::Unreachable,
+            latency_ms: None,
+        };
+    };
+
+    let _ = s.set_nodelay(true);
+    let _ = s.set_read_timeout(Some(timeout.max(Duration::from_secs(5))));
+    let _ = s.set_write_timeout(Some(timeout));
+
+    let hello = build_sidestep_client_hello(site);
+    if s.write_all(&hello).is_err() {
+        return HealthCheckResult {
+            site: site.to_owned(),
+            status: HealthStatus::Blocked,
+            latency_ms: None,
+        };
+    }
+
+    let mut buf = [0u8; 5];
+    match s.read(&mut buf) {
+        Ok(0) => HealthCheckResult {
+            site: site.to_owned(),
+            status: HealthStatus::Blocked,
+            latency_ms: None,
+        },
+        Ok(_) => HealthCheckResult {
+            site: site.to_owned(),
+            status: HealthStatus::Passed,
+            latency_ms: Some(start.elapsed().as_millis() as u64),
+        },
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::TimedOut
+                    | ErrorKind::WouldBlock
+            ) =>
+        {
+            HealthCheckResult {
+                site: site.to_owned(),
+                status: HealthStatus::Blocked,
+                latency_ms: None,
+            }
+        }
+        Err(_) => HealthCheckResult {
+            site: site.to_owned(),
+            status: HealthStatus::Blocked,
+            latency_ms: None,
+        },
+    }
+}
+
+/// Probe multiple sites in parallel threads.
+pub fn probe_sites_https_parallel(sites: &[String], timeout: Duration) -> Vec<HealthCheckResult> {
+    let handles: Vec<_> = sites
+        .iter()
+        .map(|s| {
+            let site = s.clone();
+            std::thread::spawn(move || probe_site_sidestep(&site, timeout))
+        })
+        .collect();
+    handles.into_iter().filter_map(|h| h.join().ok()).collect()
 }
 
 fn describe_winhttp_error(code: u32) -> String {
@@ -133,8 +234,8 @@ fn describe_winhttp_error(code: u32) -> String {
     }
 }
 
-/// Perform a real HTTPS `HEAD /` request via Windows WinHTTP (OS Schannel TLS + strict OS certificate
-/// validation + fresh session with `WINHTTP_DISABLE_KEEP_ALIVE` so no cached socket bypasses the filter).
+/// Direct WinHTTP HTTPS `HEAD /` check (`WINHTTP_ACCESS_TYPE_NO_PROXY`, strict OS cert
+/// validation, fresh connection via `WINHTTP_DISABLE_KEEP_ALIVE`) used in step-by-step Diagnostics.
 #[cfg(windows)]
 pub fn winhttp_https_head(
     host: &str,
@@ -142,14 +243,14 @@ pub fn winhttp_https_head(
 ) -> std::result::Result<(u16, String), (u32, String)> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_KEEP_ALIVE, WINHTTP_FLAG_SECURE,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_KEEP_ALIVE, WINHTTP_FLAG_SECURE,
         WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
         WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     };
 
     let clean = validate_hostname(host).map_err(|_| (0u32, "Invalid hostname".to_owned()))?;
-    let wide_ua: Vec<u16> = "Zeno-HealthCheck/0.3\0".encode_utf16().collect();
+    let wide_ua: Vec<u16> = "Zeno-Diagnostics/1.0\0".encode_utf16().collect();
     let wide_host: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
     let wide_verb: Vec<u16> = "HEAD\0".encode_utf16().collect();
     let wide_path: Vec<u16> = "/\0".encode_utf16().collect();
@@ -159,7 +260,7 @@ pub fn winhttp_https_head(
     unsafe {
         let session = WinHttpOpen(
             wide_ua.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
             std::ptr::null(),
             std::ptr::null(),
             0,
@@ -194,7 +295,6 @@ pub fn winhttp_https_head(
             return Err((err, describe_winhttp_error(err)));
         }
 
-        // Force a brand-new TCP/TLS connection so earlier open sockets never bypass WinDivert.
         let disable_flag: u32 = WINHTTP_DISABLE_KEEP_ALIVE;
         let _ = WinHttpSetOption(
             req,
@@ -258,7 +358,7 @@ fn try_tcp_connect_any(
     addrs: &[SocketAddr],
     timeout: Duration,
 ) -> std::result::Result<u64, String> {
-    let per_addr = timeout.min(Duration::from_millis(1500));
+    let per_addr = timeout.min(Duration::from_millis(2000));
     let mut last_err = "TCP connection failed".to_owned();
     for addr in addrs.iter().take(3) {
         let start = Instant::now();
@@ -268,59 +368,6 @@ fn try_tcp_connect_any(
         }
     }
     Err(last_err)
-}
-
-/// Real OS-stack HTTPS health check used by Zeno's Bypass monitor and Auto-Tune ladder.
-/// Guarantees a "Passed" result means DNS, TCP, OS TLS handshake + cert validation, and HTTP
-/// response all succeeded on a fresh connection through the normal Windows network stack.
-pub fn probe_site_https(site: &str, timeout: Duration) -> HealthCheckResult {
-    let (dns, addrs) = check_dns_for_host(site);
-    if !matches!(dns, DnsCheckStatus::Ok(_)) {
-        return HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Unreachable,
-            latency_ms: None,
-        };
-    }
-
-    if try_tcp_connect_any(&addrs, timeout).is_err() {
-        return HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Unreachable,
-            latency_ms: None,
-        };
-    }
-
-    let start = Instant::now();
-    match winhttp_https_head(site, timeout) {
-        Ok((_code, _detail)) => HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Passed,
-            latency_ms: Some(start.elapsed().as_millis() as u64),
-        },
-        Err((12007, _)) => HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Unreachable,
-            latency_ms: None,
-        },
-        Err(_) => HealthCheckResult {
-            site: site.to_owned(),
-            status: HealthStatus::Blocked,
-            latency_ms: None,
-        },
-    }
-}
-
-/// Probe multiple sites in parallel threads.
-pub fn probe_sites_https_parallel(sites: &[String], timeout: Duration) -> Vec<HealthCheckResult> {
-    let handles: Vec<_> = sites
-        .iter()
-        .map(|s| {
-            let site = s.clone();
-            std::thread::spawn(move || probe_site_https(&site, timeout))
-        })
-        .collect();
-    handles.into_iter().filter_map(|h| h.join().ok()).collect()
 }
 
 /// Full step-by-step site diagnostic (DNS -> TCP -> TLS -> HTTP) for Logs -> Run diagnostics.
@@ -398,7 +445,7 @@ pub fn diagnose_site(site: &str, timeout: Duration) -> SiteDiagnostic {
     }
 }
 
-/// Non-identifying UTC timestamp and Windows build label for diagnostic headers.
+/// Non-identifying UTC timestamp label for diagnostic headers.
 pub fn current_utc_iso() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

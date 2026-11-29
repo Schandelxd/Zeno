@@ -24,14 +24,14 @@ pub use fragmenter::{Fragment, fragment_hello};
 pub use health::{
     DiagnosticVerdict, DiagnosticsReport, DnsCheckStatus, HealthCheckRequest, HealthCheckResult,
     HealthChecker, HealthStatus, SiteDiagnostic, SiteDiagnosticComparison, SiteHealth, StepOutcome,
-    compute_verdict,
+    build_sidestep_client_hello, compute_verdict,
 };
 pub use logs::{LogBuffer, LogEntry};
 pub use speedtest::{SpeedTestResult, SpeedTestState};
 pub use state::{AppState, StateManager};
 pub use strategy::{
-    BypassPreset, DecoyMethod, SplitPosition, Strategy, alternative_presets, build_goodbyedpi_args,
-    format_active_flags,
+    BypassPreset, DecoyMethod, SplitPosition, Strategy, active_ttl, alternative_presets,
+    build_goodbyedpi_args, format_active_flags, sorted_ttl_candidates,
 };
 pub use tls::{ClientHello, build_decoy_hello, is_client_hello, parse_client_hello};
 pub use ttl_search::{TtlSearch, TtlSearchAction, TtlSearchState};

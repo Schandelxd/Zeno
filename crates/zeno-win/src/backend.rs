@@ -2,22 +2,20 @@
 
 use crate::driver::{resolve_vendor_files, stop_windivert_service};
 use crate::error::{Result, WinError};
-use crate::ffi::{WinDivertHandle, WinDivertLib};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 use zeno_core::backend::{BackendMetrics, DesyncBackend};
 use zeno_core::strategy::{Strategy, build_goodbyedpi_args, format_active_flags};
 
-/// Filter expression used by the independent WinDivert QUIC-drop handle.
-pub const QUIC_DROP_FILTER: &str = "outbound and udp.DstPort == 443";
-
 /// Windows Job Object wrapper configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-/// so all assigned child processes are automatically terminated by the kernel if
-/// Zeno exits, crashes, or is killed.
+/// so `goodbyedpi.exe` is guaranteed to terminate immediately if Zeno exits,
+/// crashes, or is terminated.
 pub struct KillOnCloseJob {
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -153,33 +151,64 @@ pub fn kill_stale_goodbyedpi() {
 #[cfg(not(windows))]
 pub fn kill_stale_goodbyedpi() {}
 
-/// Supervised GoodbyeDPI + WinDivert QUIC-drop backend implementing [`DesyncBackend`].
+fn spawn_output_reader<R: Read + Send + 'static>(
+    stream: R,
+    gen_id: u64,
+    active_gen: Arc<AtomicU64>,
+    confirmed: Arc<AtomicBool>,
+    log_queue: Arc<Mutex<VecDeque<String>>>,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(stream);
+        for line in reader.split(b'\n') {
+            let Ok(bytes) = line else { break };
+            if active_gen.load(Ordering::Relaxed) != gen_id {
+                break;
+            }
+            let text = String::from_utf8_lossy(&bytes).trim_end().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            if text.contains("Filter activated") {
+                confirmed.store(true, Ordering::SeqCst);
+            }
+            if let Ok(mut q) = log_queue.lock() {
+                if q.len() >= 200 {
+                    q.pop_front();
+                }
+                q.push_back(format!("gdpi| {text}"));
+            }
+        }
+    });
+}
+
+/// Sidestep-model supervised GoodbyeDPI v0.2.3rc3-2 backend implementing [`DesyncBackend`].
+/// Reads live stdout/stderr, confirms `"Filter activated"` (or 1500 ms survival),
+/// and places every child process in a `KILL_ON_JOB_CLOSE` Job Object.
 pub struct GoodbyeDpiBackend {
-    running: Arc<AtomicBool>,
-    strategy: Arc<RwLock<Strategy>>,
-    errors: Arc<AtomicU64>,
-    restarts: Arc<AtomicU64>,
-    started_at: Option<Instant>,
     vendor_dir: PathBuf,
-    job: Arc<Mutex<Option<KillOnCloseJob>>>,
-    supervisor_handle: Option<JoinHandle<()>>,
-    quic_stop: Arc<AtomicBool>,
-    quic_handle: Option<JoinHandle<()>>,
+    strategy: Arc<RwLock<Strategy>>,
+    child: Mutex<Option<Child>>,
+    job: Mutex<Option<KillOnCloseJob>>,
+    generation: Arc<AtomicU64>,
+    confirmed: Arc<AtomicBool>,
+    errors: Arc<AtomicU64>,
+    started_at: Option<Instant>,
+    output_lines: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl GoodbyeDpiBackend {
     pub fn new(vendor_dir: PathBuf) -> Self {
         Self {
-            running: Arc::new(AtomicBool::new(false)),
-            strategy: Arc::new(RwLock::new(Strategy::default())),
-            errors: Arc::new(AtomicU64::new(0)),
-            restarts: Arc::new(AtomicU64::new(0)),
-            started_at: None,
             vendor_dir,
-            job: Arc::new(Mutex::new(None)),
-            supervisor_handle: None,
-            quic_stop: Arc::new(AtomicBool::new(false)),
-            quic_handle: None,
+            strategy: Arc::new(RwLock::new(Strategy::default())),
+            child: Mutex::new(None),
+            job: Mutex::new(None),
+            generation: Arc::new(AtomicU64::new(0)),
+            confirmed: Arc::new(AtomicBool::new(false)),
+            errors: Arc::new(AtomicU64::new(0)),
+            started_at: None,
+            output_lines: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -188,113 +217,66 @@ impl GoodbyeDpiBackend {
         format_active_flags(&strat)
     }
 
-    fn spawn_goodbyedpi(
-        vendor_dir: &PathBuf,
-        strategy: &Strategy,
-        job: &KillOnCloseJob,
-    ) -> Result<Child> {
-        let paths = resolve_vendor_files(vendor_dir)?;
-        let args = build_goodbyedpi_args(strategy)
-            .map_err(|e| WinError::Driver(format!("Invalid strategy flags: {e}")))?;
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.id()))
+    }
 
-        let mut cmd = Command::new(&paths.goodbyedpi_path);
-        cmd.args(&args)
-            .current_dir(vendor_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-
-        #[cfg(windows)]
+    /// True once `goodbyedpi.exe` printed `"Filter activated"` or stayed alive >= 1500 ms.
+    pub fn is_confirmed(&self) -> bool {
+        if self.confirmed.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.is_running()
+            && self
+                .started_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            self.confirmed.store(true, Ordering::SeqCst);
+            return true;
         }
-
-        let child = cmd.spawn().map_err(|e| {
-            let msg = if e.raw_os_error() == Some(5) || e.raw_os_error() == Some(225) {
-                "Windows Security blocked goodbyedpi.exe. Allow it in Windows Security -> Protection history and try again.".to_owned()
-            } else {
-                format!("Failed to start GoodbyeDPI: {e}")
-            };
-            WinError::Driver(msg)
-        })?;
-
-        if let Err(e) = job.assign_child(&child) {
-            // Do not leave an orphan process if job assignment fails
-            let mut c = child;
-            let _ = c.kill();
-            let _ = c.wait();
-            return Err(e);
-        }
-
-        tracing::info!("Started goodbyedpi.exe with flags: {}", args.join(" "));
-        Ok(child)
+        false
     }
 
-    fn start_quic_blocker(&mut self) {
-        self.stop_quic_blocker();
-        let Ok(paths) = resolve_vendor_files(&self.vendor_dir) else {
-            return;
-        };
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        self.quic_stop = Arc::clone(&stop_flag);
-
-        let dll_path = paths.dll_path;
-        let errs = Arc::clone(&self.errors);
-        let handle = thread::Builder::new()
-            .name("zeno-quic-block".into())
-            .spawn(move || {
-                // Allow GoodbyeDPI a brief moment to initialize the WinDivert1.4 kernel driver first.
-                thread::sleep(Duration::from_millis(120));
-                if stop_flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                // SAFETY: `resolve_vendor_files` verified `WinDivert.dll`'s pinned SHA-256 digest above.
-                let Ok(lib) = (unsafe { WinDivertLib::load(&dll_path) }) else {
-                    errs.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!("Could not load WinDivert.dll for QUIC blocker");
-                    return;
-                };
-                match WinDivertHandle::open_drop(&lib, QUIC_DROP_FILTER, 0) {
-                    Ok(_drop_handle) => {
-                        tracing::info!("QUIC blocker active ({QUIC_DROP_FILTER})");
-                        while !stop_flag.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                    Err(e) => {
-                        errs.fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!("Failed to open QUIC drop filter: {e}");
-                    }
-                }
-            })
-            .ok();
-        self.quic_handle = handle;
+    /// Drain buffered stdout/stderr lines from `goodbyedpi.exe`.
+    pub fn drain_output(&self) -> Vec<String> {
+        self.output_lines
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
-    fn stop_quic_blocker(&mut self) {
-        self.quic_stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.quic_handle.take() {
-            let _ = h.join();
+    /// Non-blocking liveness poll matching Sidestep's `Engine::poll`.
+    /// Returns `Some(reason)` if `goodbyedpi.exe` exited on its own.
+    pub fn poll_exited(&mut self) -> Option<String> {
+        let mut guard = self.child.lock().ok()?;
+        let child = guard.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let pid = child.id();
+                *guard = None;
+                self.started_at = None;
+                self.confirmed.store(false, Ordering::SeqCst);
+                self.errors.fetch_add(1, Ordering::Relaxed);
+                Some(format!("goodbyedpi (PID {pid}) exited: {status}"))
+            }
+            Ok(None) => None,
+            Err(e) => Some(format!("could not query goodbyedpi status: {e}")),
         }
     }
 }
 
 impl DesyncBackend for GoodbyeDpiBackend {
     fn start(&mut self, strategy: &Strategy) -> zeno_core::Result<()> {
-        if self.running.load(Ordering::SeqCst) {
-            return Ok(());
-        }
+        let _ = self.stop();
 
-        // Validate strategy flags before touching processes or drivers
-        let _ = build_goodbyedpi_args(strategy)?;
+        let args = build_goodbyedpi_args(strategy)?;
+        let paths = resolve_vendor_files(&self.vendor_dir)
+            .map_err(|e| zeno_core::ZenoError::Strategy(e.to_string()))?;
 
-        {
-            let mut guard = self
-                .strategy
-                .write()
-                .map_err(|_| zeno_core::ZenoError::Strategy("Strategy lock poisoned".into()))?;
+        if let Ok(mut guard) = self.strategy.write() {
             *guard = strategy.clone();
         }
 
@@ -303,109 +285,82 @@ impl DesyncBackend for GoodbyeDpiBackend {
 
         let job =
             KillOnCloseJob::new().map_err(|e| zeno_core::ZenoError::Strategy(e.to_string()))?;
-        let child = Self::spawn_goodbyedpi(&self.vendor_dir, strategy, &job)
-            .map_err(|e| zeno_core::ZenoError::Strategy(e.to_string()))?;
 
+        let mut cmd = Command::new(&paths.goodbyedpi_path);
+        cmd.args(&args)
+            .current_dir(&self.vendor_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            let msg = if e.raw_os_error() == Some(5) || e.raw_os_error() == Some(225) {
+                "Windows Security blocked goodbyedpi.exe. Allow it in Windows Security -> Protection history and try again.".to_owned()
+            } else if e.raw_os_error() == Some(740) {
+                "Administrator permission is required to start goodbyedpi.exe.".to_owned()
+            } else {
+                format!("Failed to start goodbyedpi.exe: {e}")
+            };
+            zeno_core::ZenoError::Strategy(msg)
+        })?;
+
+        if let Err(e) = job.assign_child(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(zeno_core::ZenoError::Strategy(e.to_string()));
+        }
+
+        let gen_id = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.confirmed.store(false, Ordering::SeqCst);
+
+        if let Some(out) = child.stdout.take() {
+            spawn_output_reader(
+                out,
+                gen_id,
+                Arc::clone(&self.generation),
+                Arc::clone(&self.confirmed),
+                Arc::clone(&self.output_lines),
+            );
+        }
+        if let Some(err) = child.stderr.take() {
+            spawn_output_reader(
+                err,
+                gen_id,
+                Arc::clone(&self.generation),
+                Arc::clone(&self.confirmed),
+                Arc::clone(&self.output_lines),
+            );
+        }
+
+        if let Ok(mut guard) = self.child.lock() {
+            *guard = Some(child);
+        }
         if let Ok(mut guard) = self.job.lock() {
             *guard = Some(job);
         }
-
-        self.running.store(true, Ordering::SeqCst);
         self.started_at = Some(Instant::now());
-
-        if strategy.block_quic {
-            self.start_quic_blocker();
-        }
-
-        let running = Arc::clone(&self.running);
-        let strat_arc = Arc::clone(&self.strategy);
-        let vendor_dir = self.vendor_dir.clone();
-        let job_arc = Arc::clone(&self.job);
-        let errs_arc = Arc::clone(&self.errors);
-        let restarts_arc = Arc::clone(&self.restarts);
-
-        let sup = thread::Builder::new()
-            .name("zeno-gdpi-supervisor".into())
-            .spawn(move || {
-                let mut child = child;
-                let mut rapid_crashes = 0u32;
-                let mut last_crash = Instant::now();
-
-                while running.load(Ordering::Relaxed) {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            if !running.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            errs_arc.fetch_add(1, Ordering::Relaxed);
-                            tracing::warn!("goodbyedpi.exe exited unexpectedly: {status}");
-
-                            if last_crash.elapsed() > Duration::from_secs(15) {
-                                rapid_crashes = 0;
-                            }
-                            rapid_crashes += 1;
-                            last_crash = Instant::now();
-                            if rapid_crashes > 5 {
-                                tracing::error!(
-                                    "goodbyedpi.exe crashed repeatedly; stopping supervisor"
-                                );
-                                running.store(false, Ordering::SeqCst);
-                                break;
-                            }
-
-                            thread::sleep(Duration::from_millis(400));
-                            if !running.load(Ordering::Relaxed) {
-                                break;
-                            }
-
-                            let strat = strat_arc.read().map(|g| g.clone()).unwrap_or_default();
-                            let guard = job_arc.lock().ok();
-                            if let Some(ref g) = guard
-                                && let Some(ref j) = **g
-                            {
-                                match Self::spawn_goodbyedpi(&vendor_dir, &strat, j) {
-                                    Ok(new_child) => {
-                                        restarts_arc.fetch_add(1, Ordering::Relaxed);
-                                        child = new_child;
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Failed to restart goodbyedpi.exe: {e}");
-                                        running.store(false, Ordering::SeqCst);
-                                        break;
-                                    }
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        Ok(None) => {
-                            thread::sleep(Duration::from_millis(150));
-                        }
-                        Err(e) => {
-                            tracing::warn!("Error polling goodbyedpi.exe: {e}");
-                            thread::sleep(Duration::from_millis(200));
-                        }
-                    }
-                }
-
-                let _ = child.kill();
-                let _ = child.wait();
-            })
-            .map_err(zeno_core::ZenoError::Io)?;
-
-        self.supervisor_handle = Some(sup);
+        tracing::info!("Started goodbyedpi.exe with flags: {}", args.join(" "));
         Ok(())
     }
 
     fn stop(&mut self) -> zeno_core::Result<()> {
-        self.running.store(false, Ordering::SeqCst);
-        self.stop_quic_blocker();
-        // Dropping the Job Object immediately terminates goodbyedpi.exe via KILL_ON_JOB_CLOSE
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.confirmed.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut c) = guard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         if let Ok(mut guard) = self.job.lock() {
             *guard = None;
-        }
-        if let Some(handle) = self.supervisor_handle.take() {
-            let _ = handle.join();
         }
         kill_stale_goodbyedpi();
         stop_windivert_service();
@@ -414,28 +369,23 @@ impl DesyncBackend for GoodbyeDpiBackend {
     }
 
     fn apply(&mut self, strategy: &Strategy) -> zeno_core::Result<()> {
-        let was_running = self.is_running();
-        if was_running {
+        if self.is_running() {
             self.stop()?;
             self.start(strategy)?;
-        } else {
-            let mut guard = self
-                .strategy
-                .write()
-                .map_err(|_| zeno_core::ZenoError::Strategy("Strategy lock poisoned".into()))?;
+        } else if let Ok(mut guard) = self.strategy.write() {
             *guard = strategy.clone();
         }
         Ok(())
     }
 
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.child.lock().ok().is_some_and(|g| g.is_some())
     }
 
     fn metrics(&self) -> BackendMetrics {
         BackendMetrics {
-            packets_processed: self.restarts.load(Ordering::Relaxed),
-            hellos_desynchronized: 0,
+            packets_processed: self.child_pid().map(u64::from).unwrap_or(0),
+            hellos_desynchronized: u64::from(self.confirmed.load(Ordering::Relaxed)),
             errors: self.errors.load(Ordering::Relaxed),
             uptime_secs: self.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
         }
@@ -459,11 +409,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quic_drop_filter_targets_outbound_udp_443() {
-        assert_eq!(QUIC_DROP_FILTER, "outbound and udp.DstPort == 443");
-    }
-
-    #[test]
     #[cfg(windows)]
     fn job_object_kills_child_when_dropped() {
         use std::os::windows::process::CommandExt;
@@ -480,10 +425,7 @@ mod tests {
             .expect("spawn dummy child");
         job.assign_child(&child).expect("assign child to job");
 
-        // Confirm child is alive
         assert!(child.try_wait().unwrap().is_none());
-
-        // Drop the Job Object handle -> kernel must kill child immediately
         drop(job);
 
         let mut exited = false;

@@ -3,13 +3,13 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Pinned SHA-256 hashes for official GoodbyeDPI v0.2.2 (`x86_64`) and matching WinDivert binaries.
+/// Pinned SHA-256 hashes for official GoodbyeDPI v0.2.3rc3-2 (`x86_64`) and matching WinDivert 2.2 binaries.
 pub const EXPECTED_GOODBYEDPI_SHA256: &str =
-    "331AC6C1D22BA5A0A217F3F27D0D823051869CAFC8B8EF7F2002FA2ACCEBC74E";
+    "8D412B094BB9C137FF25BA9A794D1122ECC84BB776DEBFF6C249723A13CC31CD";
 pub const EXPECTED_DLL_SHA256: &str =
-    "A97859785A2DF1D4462E7D48D33CCBD89FEDD40DAC4970F4AFD89E63F59EE1EC";
+    "6110BFA44667405179C3E15E12AF1B62037E447ED59B054B19042032995E6C7E";
 pub const EXPECTED_SYS_SHA256: &str =
-    "53AB28EC00BE6E6F8AEFA9EE76FC2735E94D7F3F9DBC06EB2B7AC8CD3084A6AF";
+    "E69B5BA3F0CD6CFB2983E442636E7F0B342B61B15264B0328317D4559C82CF50";
 
 /// Resolved paths to the verified GoodbyeDPI executable, WinDivert DLL, and kernel driver.
 #[derive(Debug, Clone)]
@@ -40,7 +40,7 @@ pub fn verify_pinned_hash(path: &Path, expected: &str) -> Result<()> {
 }
 
 /// Locate and verify `goodbyedpi.exe`, `WinDivert.dll`, and `WinDivert64.sys` in `vendor_dir`
-/// against the pinned SHA-256 digests from the official GoodbyeDPI v0.2.2 release.
+/// against the pinned SHA-256 digests from the official GoodbyeDPI v0.2.3rc3-2 release.
 pub fn resolve_vendor_files(vendor_dir: &Path) -> Result<VendorPaths> {
     resolve_vendor_files_with_hashes(
         vendor_dir,
@@ -78,7 +78,38 @@ pub fn resolve_vendor_files_with_hashes(
     })
 }
 
-/// Stop and unload any lingering WinDivert kernel driver services (`WinDivert1.4` and `WinDivert`).
+/// Write/repair embedded vendor binaries into `vendor_dir` where missing or mismatched,
+/// verifying pinned SHA-256 digests after writing.
+pub fn ensure_embedded_vendor_files(
+    vendor_dir: &Path,
+    gdpi_bytes: &[u8],
+    dll_bytes: &[u8],
+    sys_bytes: &[u8],
+) -> Result<Vec<&'static str>> {
+    if gdpi_bytes.is_empty() || dll_bytes.is_empty() || sys_bytes.is_empty() {
+        resolve_vendor_files(vendor_dir)?;
+        return Ok(Vec::new());
+    }
+
+    fs::create_dir_all(vendor_dir)?;
+    let mut repaired = Vec::new();
+    for (name, bytes, expected_hash) in [
+        ("goodbyedpi.exe", gdpi_bytes, EXPECTED_GOODBYEDPI_SHA256),
+        ("WinDivert.dll", dll_bytes, EXPECTED_DLL_SHA256),
+        ("WinDivert64.sys", sys_bytes, EXPECTED_SYS_SHA256),
+    ] {
+        let p = vendor_dir.join(name);
+        let ok = p.exists() && verify_pinned_hash(&p, expected_hash).is_ok();
+        if !ok {
+            fs::write(&p, bytes)?;
+            verify_pinned_hash(&p, expected_hash)?;
+            repaired.push(name);
+        }
+    }
+    Ok(repaired)
+}
+
+/// Stop and unload any lingering WinDivert kernel driver services (`WinDivert` and `WinDivert1.4`).
 #[cfg(windows)]
 pub fn stop_windivert_service() {
     use windows_sys::Win32::System::Services::{
@@ -92,7 +123,7 @@ pub fn stop_windivert_service() {
         if scm.is_null() {
             return;
         }
-        for name in ["WinDivert1.4", "WinDivert"] {
+        for name in ["WinDivert", "WinDivert1.4"] {
             let service_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             let svc = OpenServiceW(
                 scm,

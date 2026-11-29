@@ -327,6 +327,108 @@ pub fn build_probe_client_hello(sni: &str) -> Vec<u8> {
     out
 }
 
+/// Build a full realistic TLS 1.3 ClientHello (SNI, supported_groups, ec_point_formats,
+/// signature_algorithms, ALPN http/1.1, supported_versions 1.3/1.2, psk_key_exchange_modes,
+/// x25519 key_share, and 7 cipher suites) matching Sidestep's block-detector probe.
+pub fn build_sidestep_client_hello(host: &str) -> Vec<u8> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::UNIX_EPOCH;
+
+    fn rand32() -> [u8; 32] {
+        static CTR: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let mut x = t
+            ^ CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+            ^ ((std::process::id() as u64) << 32);
+        let mut out = [0u8; 32];
+        for chunk in out.chunks_mut(8) {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            chunk.copy_from_slice(&x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
+        }
+        out
+    }
+
+    fn u16be(v: &mut Vec<u8>, n: usize) {
+        v.extend_from_slice(&(n as u16).to_be_bytes());
+    }
+
+    fn ext(v: &mut Vec<u8>, ty: u16, body: &[u8]) {
+        u16be(v, ty as usize);
+        u16be(v, body.len());
+        v.extend_from_slice(body);
+    }
+
+    let h = host.as_bytes();
+    let mut e = Vec::new();
+
+    // 0x0000: server_name
+    let mut sni = Vec::new();
+    u16be(&mut sni, h.len() + 3);
+    sni.push(0);
+    u16be(&mut sni, h.len());
+    sni.extend_from_slice(h);
+    ext(&mut e, 0x0000, &sni);
+
+    // 0x000a: supported_groups (x25519, secp256r1)
+    ext(&mut e, 0x000a, &[0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+    // 0x000b: ec_point_formats (uncompressed)
+    ext(&mut e, 0x000b, &[0x01, 0x00]);
+
+    // 0x000d: signature_algorithms
+    let mut sa = Vec::new();
+    let algs: [u16; 8] = [
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+    ];
+    u16be(&mut sa, algs.len() * 2);
+    for a in algs {
+        u16be(&mut sa, a as usize);
+    }
+    ext(&mut e, 0x000d, &sa);
+
+    // 0x0010: ALPN http/1.1
+    ext(&mut e, 0x0010, b"\x00\x09\x08http/1.1");
+    // 0x002b: supported_versions (TLS 1.3, 1.2)
+    ext(&mut e, 0x002b, &[0x04, 0x03, 0x04, 0x03, 0x03]);
+    // 0x002d: psk_key_exchange_modes (psk_dhe_ke)
+    ext(&mut e, 0x002d, &[0x01, 0x01]);
+
+    // 0x0033: key_share (x25519)
+    let mut ks = Vec::new();
+    u16be(&mut ks, 36);
+    u16be(&mut ks, 0x001d);
+    u16be(&mut ks, 32);
+    ks.extend_from_slice(&rand32());
+    ext(&mut e, 0x0033, &ks);
+
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&rand32());
+    body.push(32);
+    body.extend_from_slice(&rand32());
+
+    let suites: [u16; 7] = [0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030];
+    u16be(&mut body, suites.len() * 2);
+    for s in suites {
+        u16be(&mut body, s as usize);
+    }
+    body.extend_from_slice(&[0x01, 0x00]);
+    u16be(&mut body, e.len());
+    body.extend_from_slice(&e);
+
+    let mut hs = vec![0x01];
+    hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    hs.extend_from_slice(&body);
+
+    let mut rec = vec![0x16, 0x03, 0x01];
+    u16be(&mut rec, hs.len());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +439,11 @@ mod tests {
         let raw = build_probe_client_hello("store.steampowered.com");
         let parsed = parse_client_hello(&raw).expect("valid probe ClientHello");
         assert_eq!(parsed.sni.as_deref(), Some("store.steampowered.com"));
+
+        let tls13 = build_sidestep_client_hello("epicgames.com");
+        let parsed13 = parse_client_hello(&tls13).expect("valid TLS 1.3 Sidestep ClientHello");
+        assert_eq!(parsed13.sni.as_deref(), Some("epicgames.com"));
+        assert!(tls13.len() > 150);
     }
 
     #[test]

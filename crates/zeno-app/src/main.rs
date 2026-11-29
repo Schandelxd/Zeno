@@ -19,19 +19,89 @@ use zeno_core::health::{
 use zeno_core::logs::LogBuffer;
 use zeno_core::speedtest::{SpeedTestResult, format_mbps};
 use zeno_core::state::{AppState, StateManager};
-use zeno_core::strategy::{BypassPreset, DecoyMethod, Strategy, format_active_flags};
+use zeno_core::strategy::{
+    BypassPreset, DecoyMethod, SplitPosition, Strategy, format_active_flags,
+};
+use zeno_core::ttl_search::TtlSearchState;
 use zeno_win::driver::stop_windivert_service;
 use zeno_win::setup::{WindowsSetupOps, install_atomic, uninstall_atomic};
 use zeno_win::{
     GoodbyeDpiBackend, InstallRequest, SingleInstanceGuard, TrayEvent, TrayHandle, current_utc_iso,
-    diagnose_site, drag_active_window, focus_existing_window, is_user_admin, is_windows_dark_theme,
-    kill_stale_goodbyedpi, probe_sites_https_parallel, relaunch_elevated, run_https_speed_test,
-    windows_os_summary,
+    diagnose_site, drag_active_window, ensure_embedded_vendor_files, focus_existing_window,
+    is_user_admin, is_windows_dark_theme, kill_stale_goodbyedpi, probe_sites_https_parallel,
+    relaunch_elevated, run_https_speed_test, windows_os_summary,
 };
 
 slint::include_modules!();
 
-const APP_VERSION: &str = "0.3.0";
+const APP_VERSION: &str = "0.4.0";
+
+// Embedded self-contained GoodbyeDPI 0.2.3rc3-2 + WinDivert 2.2 payload (identical to Sidestep)
+const EMBEDDED_GOODBYEDPI_EXE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_goodbyedpi_exe.bin"));
+const EMBEDDED_WINDIVERT_DLL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_windivert_dll.bin"));
+const EMBEDDED_WINDIVERT_SYS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_windivert_sys.bin"));
+const EMBEDDED_LICENSE_GDPI: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_license_gdpi.txt"));
+const EMBEDDED_LICENSE_WD: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/embedded_license_wd.txt"));
+const EMBEDDED_NOTICE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_notice.txt"));
+
+const PRESET_CHOICES: [BypassPreset; 6] = [
+    BypassPreset::Standard,
+    BypassPreset::FragBySni,
+    BypassPreset::Mode9,
+    BypassPreset::Mode5,
+    BypassPreset::Mode6,
+    BypassPreset::PassiveLowTtl(3),
+];
+
+fn preset_to_idx(p: BypassPreset) -> i32 {
+    match p {
+        BypassPreset::Standard => 0,
+        BypassPreset::FragBySni => 1,
+        BypassPreset::Mode9 => 2,
+        BypassPreset::Mode5 => 3,
+        BypassPreset::Mode6 => 4,
+        BypassPreset::PassiveLowTtl(_) => 5,
+        _ => 0,
+    }
+}
+
+fn vendor_dir_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vendor")))
+        .unwrap_or_else(|| PathBuf::from("vendor"))
+}
+
+fn ensure_vendor_ready() -> Result<(), String> {
+    let dir = vendor_dir_path();
+    if let Ok(repaired) = ensure_embedded_vendor_files(
+        &dir,
+        EMBEDDED_GOODBYEDPI_EXE,
+        EMBEDDED_WINDIVERT_DLL,
+        EMBEDDED_WINDIVERT_SYS,
+    ) {
+        if !repaired.is_empty() {
+            for (name, bytes) in [
+                ("LICENSE-GoodbyeDPI.txt", EMBEDDED_LICENSE_GDPI),
+                ("LICENSE-WinDivert.txt", EMBEDDED_LICENSE_WD),
+                ("NOTICE.txt", EMBEDDED_NOTICE),
+            ] {
+                if !bytes.is_empty() {
+                    let _ = std::fs::write(dir.join(name), bytes);
+                }
+            }
+        }
+        return Ok(());
+    }
+    zeno_win::driver::resolve_vendor_files(&dir)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
 
 fn installed_config_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -71,11 +141,7 @@ fn create_backend() -> Box<dyn DesyncBackend> {
     if cfg!(feature = "preview") {
         Box::new(mock_backend::MockBackend::new())
     } else {
-        let vendor_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("vendor")))
-            .unwrap_or_else(|| PathBuf::from("vendor"));
-        Box::new(GoodbyeDpiBackend::new(vendor_dir))
+        Box::new(GoodbyeDpiBackend::new(vendor_dir_path()))
     }
 }
 
@@ -89,7 +155,7 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
         AppState::Starting => (
             "starting",
             "Starting…".to_owned(),
-            "Starting GoodbyeDPI".to_owned(),
+            "Opening GoodbyeDPI packet filter…".to_owned(),
         ),
         AppState::On => (
             "on",
@@ -107,13 +173,13 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
         ),
         AppState::Searching => {
             let ttl_sub = match mgr.ttl_search.state() {
-                zeno_core::ttl_search::TtlSearchState::Searching { ttl } => {
-                    format!("Testing TTL {ttl} of 12…")
+                TtlSearchState::Searching { ttl, step, total } => {
+                    format!("Testing TTL {ttl} ({step} of {total})…")
                 }
-                zeno_core::ttl_search::TtlSearchState::SearchingAlt { index, total } => {
-                    format!("Testing alternative mode {index} of {total}…")
+                TtlSearchState::SearchingAlt { index, total } => {
+                    format!("Testing fallback preset {index} of {total}…")
                 }
-                _ => "Finding a working preset…".to_owned(),
+                _ => "Finding a working TTL…".to_owned(),
             };
             ("tuning", "Finding the best settings…".to_owned(), ttl_sub)
         }
@@ -157,8 +223,10 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
         .collect();
     app.set_logs(ModelRc::new(VecModel::from(log_rows)));
 
+    app.set_preset_label(SharedString::from(mgr.strategy.preset.label()));
+    app.set_manual_preset_idx(preset_to_idx(mgr.strategy.preset));
     match mgr.strategy.preset {
-        BypassPreset::Standard => match mgr.strategy.decoy_method {
+        BypassPreset::Standard | BypassPreset::FragBySni => match mgr.strategy.decoy_method {
             DecoyMethod::WrongChecksum => {
                 app.set_ttl_label(SharedString::from("Auto (checksum)"));
                 app.set_fake_label(SharedString::from("Bad checksum"));
@@ -170,27 +238,49 @@ fn sync_ui(app: &App, mgr: &StateManager, logs: &LogBuffer) {
                 app.set_manual_ttl(i32::from(ttl));
             }
         },
-        BypassPreset::WrongSeq => {
-            app.set_ttl_label(SharedString::from("Alt (wrong seq)"));
-            app.set_fake_label(SharedString::from("Wrong TCP seq"));
+        BypassPreset::Mode9 => {
+            app.set_ttl_label(SharedString::from("Preset -9"));
+            app.set_fake_label(SharedString::from("Wrong seq + checksum"));
         }
         BypassPreset::Mode5 => {
             app.set_ttl_label(SharedString::from("Auto TTL (-5)"));
-            app.set_fake_label(SharedString::from("GoodbyeDPI -5"));
+            app.set_fake_label(SharedString::from("Auto TTL"));
         }
         BypassPreset::Mode6 => {
-            app.set_ttl_label(SharedString::from("Wrong seq (-6)"));
-            app.set_fake_label(SharedString::from("GoodbyeDPI -6"));
+            app.set_ttl_label(SharedString::from("Preset -6"));
+            app.set_fake_label(SharedString::from("Wrong TCP seq"));
         }
         BypassPreset::PassiveLowTtl(ttl) => {
             app.set_ttl_label(SharedString::from(format!("Passive TTL {ttl}")));
             app.set_fake_label(SharedString::from(format!("Low TTL ({ttl})")));
+        }
+        BypassPreset::Mode7 => {
+            app.set_ttl_label(SharedString::from("Preset -7"));
+            app.set_fake_label(SharedString::from("Bad checksum"));
+        }
+        BypassPreset::WrongSeq => {
+            app.set_ttl_label(SharedString::from("Alt (wrong seq)"));
+            app.set_fake_label(SharedString::from("Wrong TCP seq"));
         }
         BypassPreset::Mode1 => {
             app.set_ttl_label(SharedString::from("Legacy (-1)"));
             app.set_fake_label(SharedString::from("GoodbyeDPI -1"));
         }
     }
+    let frag_desc = match mgr.strategy.preset {
+        BypassPreset::FragBySni => "Split right before SNI, reverse order",
+        _ => match mgr.strategy.split_position {
+            SplitPosition::MidSni => "Split right before SNI, reverse order",
+            SplitPosition::Offset(n) => {
+                if n == 2 {
+                    "Split at 2, reverse order"
+                } else {
+                    "Custom split, reverse order"
+                }
+            }
+        },
+    };
+    app.set_frag_label(SharedString::from(frag_desc));
     app.set_active_flags(SharedString::from(format_active_flags(&mgr.strategy)));
     app.set_block_quic(mgr.strategy.block_quic);
     app.set_use_public_dns(mgr.strategy.use_public_dns);
@@ -250,7 +340,6 @@ enum DiagMsg {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Handle --uninstall CLI flag before UI startup
     if std::env::args().any(|a| a == "--uninstall") {
         kill_stale_goodbyedpi();
         let exe = std::env::current_exe()?;
@@ -261,7 +350,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Single-instance guard (non-preview): focus existing window if already running
     let _instance_guard = if !cfg!(feature = "preview") {
         match SingleInstanceGuard::try_acquire() {
             Ok(Some(g)) => Some(g),
@@ -275,7 +363,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // Clean any orphaned GoodbyeDPI process or WinDivert driver service from an earlier crash
     if !cfg!(feature = "preview") {
         kill_stale_goodbyedpi();
         stop_windivert_service();
@@ -294,6 +381,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         first_run = true;
     }
     let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
+    let auto_turn_on_arg = std::env::args().any(|a| a == "--turn-on");
 
     let logs_rc = Rc::new(RefCell::new(LogBuffer::default()));
     let last_diag_report: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -350,38 +438,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         app.set_speed_ping(SharedString::from(last.ping_ms.to_string()));
     }
 
-    sync_ui(&app, &state_mgr.borrow(), &logs_rc.borrow());
-
-    // Verify GoodbyeDPI + WinDivert binaries at launch (non-preview)
-    if !cfg!(feature = "preview") {
-        let vendor_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("vendor")))
-            .unwrap_or_else(|| PathBuf::from("vendor"));
-        if zeno_win::driver::resolve_vendor_files(&vendor_dir).is_err() {
-            app.set_driver_damaged(true);
-            state_mgr
-                .borrow_mut()
-                .on_error("Zeno’s driver files are missing or damaged");
-            sync_ui(&app, &state_mgr.borrow(), &logs_rc.borrow());
-        }
+    // Automatically write/repair embedded vendor binaries at launch when writable
+    if !cfg!(feature = "preview") && ensure_vendor_ready().is_err() {
+        app.set_driver_damaged(true);
+        state_mgr
+            .borrow_mut()
+            .on_error("Zeno’s driver files are missing or damaged");
     }
+
+    logs_rc
+        .borrow_mut()
+        .push(format!("Zeno {APP_VERSION} ready (GoodbyeDPI 0.2.3rc3)"));
+    sync_ui(&app, &state_mgr.borrow(), &logs_rc.borrow());
 
     // Repair driver callback
     {
         let app_weak = app.as_weak();
+        let mgr = Rc::clone(&state_mgr);
+        let logs = Rc::clone(&logs_rc);
         app.on_repair_driver(move || {
-            let setup_exe = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("Zeno-Setup.exe")))
-                .filter(|p| p.exists());
-            if let Some(exe) = setup_exe {
-                let _ = std::process::Command::new(exe).arg("--repair").spawn();
-                let _ = slint::quit_event_loop();
-            } else if let Some(a) = app_weak.upgrade() {
-                a.set_status_sub(SharedString::from(
-                    "Run Zeno-Setup.exe --repair to restore missing driver files.",
-                ));
+            if !is_user_admin() {
+                if let Ok(true) = relaunch_elevated("") {
+                    let _ = slint::quit_event_loop();
+                }
+                return;
+            }
+            match ensure_vendor_ready() {
+                Ok(()) => {
+                    if let Some(a) = app_weak.upgrade() {
+                        a.set_driver_damaged(false);
+                        mgr.borrow_mut().stop();
+                        logs.borrow_mut()
+                            .push("Restored GoodbyeDPI & WinDivert files");
+                        sync_ui(&a, &mgr.borrow(), &logs.borrow());
+                    }
+                }
+                Err(e) => {
+                    let setup_exe = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join("Zeno-Setup.exe")))
+                        .filter(|p| p.exists());
+                    if let Some(exe) = setup_exe {
+                        let _ = std::process::Command::new(exe).arg("--repair").spawn();
+                        let _ = slint::quit_event_loop();
+                    } else if let Some(a) = app_weak.upgrade() {
+                        a.set_status_sub(SharedString::from(e));
+                    }
+                }
             }
         });
     }
@@ -472,6 +575,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let diag_running = Rc::new(Cell::new(false));
+    let initial_probe_dispatched = Rc::new(Cell::new(false));
 
     // Shared non-blocking health-check result channel
     let health_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<Vec<HealthCheckResult>>>>> =
@@ -482,15 +586,75 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
         let logs = Rc::clone(&logs_rc);
+        let cfg_rc = Rc::clone(&config_rc);
         let h_rx = Rc::clone(&health_rx);
         let d_run = Rc::clone(&diag_running);
+        let init_dispatched = Rc::clone(&initial_probe_dispatched);
+
         health_poll_timer.start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(80),
+            Duration::from_millis(150),
             move || {
+                let Some(app) = app_weak.upgrade() else {
+                    return;
+                };
+
+                // Always drain stdout/stderr lines from goodbyedpi.exe into Logs
+                let mut gdpi_lines = be.borrow().drain_output();
+                if !gdpi_lines.is_empty() {
+                    let mut logs_b = logs.borrow_mut();
+                    for line in gdpi_lines.drain(..) {
+                        logs_b.push(line);
+                    }
+                    sync_ui(&app, &mgr.borrow(), &logs_b);
+                }
+
                 if d_run.get() {
                     return;
                 }
+
+                // Detect unexpected child exit (Sidestep Engine::poll contract)
+                if mgr.borrow().state != AppState::Searching
+                    && let Some(exit_msg) = be.borrow_mut().poll_exited()
+                {
+                    *h_rx.borrow_mut() = None;
+                    init_dispatched.set(false);
+                    let mut mgr_b = mgr.borrow_mut();
+                    let mut logs_b = logs.borrow_mut();
+                    logs_b.push(exit_msg);
+                    mgr_b.on_error("GoodbyeDPI stopped unexpectedly. Check Logs.");
+                    sync_ui(&app, &mgr_b, &logs_b);
+                    return;
+                }
+
+                // Wait until goodbyedpi.exe confirms "Filter activated" (or 1500 ms) before probing
+                if mgr.borrow().state == AppState::Starting
+                    && be.borrow().is_confirmed()
+                    && !init_dispatched.get()
+                {
+                    init_dispatched.set(true);
+                    mgr.borrow_mut().mark_running();
+                    logs.borrow_mut()
+                        .push("GoodbyeDPI filter activated; checking test sites…");
+                    sync_ui(&app, &mgr.borrow(), &logs.borrow());
+
+                    let sites: Vec<String> = mgr
+                        .borrow()
+                        .health
+                        .sites
+                        .iter()
+                        .map(|s| s.site.clone())
+                        .collect();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    *h_rx.borrow_mut() = Some(rx);
+                    std::thread::spawn(move || {
+                        let results = probe_sites_real(&sites, Duration::from_secs(4));
+                        let _ = tx.send(results);
+                    });
+                    return;
+                }
+
+                // Consume completed health probe results
                 let finished = if let Some(ref rx) = *h_rx.borrow() {
                     rx.try_recv().ok()
                 } else {
@@ -498,9 +662,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 if let Some(results) = finished {
                     *h_rx.borrow_mut() = None;
-                    let Some(app) = app_weak.upgrade() else {
-                        return;
-                    };
                     if !be.borrow().is_running() {
                         return;
                     }
@@ -513,12 +674,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or_default();
                         logs_b.push(format!("{} {:?}{lat}", r.site, r.status));
                     }
-                    if let Some(new_strat) = mgr_b.on_health_results(&results) {
-                        logs_b.push(format!(
-                            "Auto-tune restarting GoodbyeDPI: {}",
-                            format_active_flags(&new_strat)
-                        ));
-                        let _ = be.borrow_mut().apply(&new_strat);
+                    let auto_tune = cfg_rc.borrow().strategy_auto;
+                    if auto_tune {
+                        if let Some(new_strat) = mgr_b.on_health_results(&results) {
+                            logs_b.push(format!(
+                                "Site blocked; starting TTL search ({})",
+                                format_active_flags(&new_strat)
+                            ));
+                            let _ = be.borrow_mut().apply(&new_strat);
+                        }
+                    } else {
+                        mgr_b.health.apply_results(&results);
+                        match mgr_b.health.overall_status() {
+                            HealthStatus::Passed => {
+                                mgr_b.warning = None;
+                                mgr_b.state = AppState::On;
+                            }
+                            HealthStatus::Unreachable => {
+                                mgr_b.warning = Some(
+                                    "Unreachable: blocked by IP/DNS, Zeno can't fix this".into(),
+                                );
+                                mgr_b.state = AppState::Unreachable;
+                            }
+                            HealthStatus::Blocked => {
+                                mgr_b.warning =
+                                    Some("Blocked (Auto-tune is off in Advanced)".into());
+                                mgr_b.state = AppState::Blocked;
+                            }
+                            HealthStatus::Unknown => {}
+                        }
                     }
                     sync_ui(&app, &mgr_b, &logs_b);
                 }
@@ -536,13 +720,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Toggle bypass (non-blocking: starts GoodbyeDPI + QUIC drop and probes sites via real HTTPS)
+    // Toggle bypass
     {
         let app_weak = app.as_weak();
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
         let logs = Rc::clone(&logs_rc);
         let h_rx = Rc::clone(&health_rx);
+        let init_dispatched = Rc::clone(&initial_probe_dispatched);
         app.on_toggle_bypass(move || {
             let Some(app) = app_weak.upgrade() else {
                 return;
@@ -553,6 +738,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if be_b.is_running() {
                 *h_rx.borrow_mut() = None;
+                init_dispatched.set(false);
                 if let Err(e) = be_b.stop() {
                     mgr_b.on_error(e.to_string());
                     logs_b.push(format!("Stop failed: {e}"));
@@ -562,7 +748,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 if !cfg!(feature = "preview") && !is_user_admin() {
-                    match relaunch_elevated("") {
+                    match relaunch_elevated("--turn-on") {
                         Ok(true) => {
                             let _ = slint::quit_event_loop();
                             return;
@@ -577,36 +763,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                if !cfg!(feature = "preview")
+                    && let Err(e) = ensure_vendor_ready()
+                {
+                    app.set_driver_damaged(true);
+                    mgr_b.on_error(e.clone());
+                    logs_b.push(format!("Vendor verify failed: {e}"));
+                    sync_ui(&app, &mgr_b, &logs_b);
+                    return;
+                }
+                init_dispatched.set(false);
                 mgr_b.start();
                 logs_b.push(format!(
-                    "Starting GoodbyeDPI ({}, QUIC block={})",
-                    format_active_flags(&mgr_b.strategy),
-                    if mgr_b.strategy.block_quic {
-                        "on"
-                    } else {
-                        "off"
-                    }
+                    "Starting goodbyedpi.exe {}",
+                    format_active_flags(&mgr_b.strategy)
                 ));
                 sync_ui(&app, &mgr_b, &logs_b);
-                match be_b.start(&mgr_b.strategy) {
-                    Ok(()) => {
-                        mgr_b.mark_running();
-                        logs_b.push("Bypass started");
-                        let sites: Vec<String> =
-                            mgr_b.health.sites.iter().map(|s| s.site.clone()).collect();
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        *h_rx.borrow_mut() = Some(rx);
-                        std::thread::spawn(move || {
-                            // Brief settling delay so GoodbyeDPI & WinDivert finish opening filters
-                            std::thread::sleep(Duration::from_millis(250));
-                            let results = probe_sites_real(&sites, Duration::from_secs(4));
-                            let _ = tx.send(results);
-                        });
-                    }
-                    Err(e) => {
-                        mgr_b.on_error(e.to_string());
-                        logs_b.push(format!("Start failed: {e}"));
-                    }
+                if let Err(e) = be_b.start(&mgr_b.strategy) {
+                    mgr_b.on_error(e.to_string());
+                    logs_b.push(format!("Start failed: {e}"));
                 }
             }
             sync_ui(&app, &mgr_b, &logs_b);
@@ -797,7 +972,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Strategy changed / reset
+    // Strategy changed / find best / reset
     {
         let app_weak = app.as_weak();
         let cfg_rc = Rc::clone(&config_rc);
@@ -814,7 +989,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg_b.strategy.block_quic = app.get_block_quic();
             cfg_b.strategy.use_public_dns = app.get_use_public_dns();
             if !cfg_b.strategy_auto {
-                cfg_b.strategy.preset = BypassPreset::Standard;
+                let p_idx = (app.get_manual_preset_idx() as usize).min(PRESET_CHOICES.len() - 1);
+                cfg_b.strategy.preset = PRESET_CHOICES[p_idx];
                 let ttl_val = app.get_manual_ttl();
                 cfg_b.strategy.decoy_method = if ttl_val <= 0 {
                     DecoyMethod::WrongChecksum
@@ -827,11 +1003,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if be.borrow().is_running() {
                 let _ = be.borrow_mut().apply(&cfg_b.strategy);
                 logs.borrow_mut().push(format!(
-                    "Restarted GoodbyeDPI: {}",
+                    "Restarted goodbyedpi.exe: {}",
                     format_active_flags(&cfg_b.strategy)
                 ));
             }
             sync_ui(&app, &mgr.borrow(), &logs.borrow());
+        });
+    }
+    {
+        let app_weak = app.as_weak();
+        let mgr = Rc::clone(&state_mgr);
+        let be = Rc::clone(&backend);
+        let logs = Rc::clone(&logs_rc);
+        app.on_find_best(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            if !be.borrow().is_running() {
+                logs.borrow_mut()
+                    .push("Turn on bypass first before running Find best settings.");
+                sync_ui(&app, &mgr.borrow(), &logs.borrow());
+                return;
+            }
+            let next = {
+                let mut mgr_b = mgr.borrow_mut();
+                mgr_b.state = AppState::Searching;
+                let base = mgr_b.strategy.clone();
+                let n = mgr_b.ttl_search.start(base);
+                mgr_b.strategy = n.clone();
+                n
+            };
+            let _ = be.borrow_mut().apply(&next);
+            logs.borrow_mut().push(format!(
+                "Manual TTL search started ({})",
+                format_active_flags(&next)
+            ));
+            sync_ui(&app, &mgr.borrow(), &logs.borrow());
+            app.set_current_page(SharedString::from("home"));
         });
     }
     {
@@ -849,6 +1057,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg_b.strategy = Strategy::default();
             let _ = cfg_b.save(&config_path(&cfg_b));
             app.set_strategy_mode_idx(0);
+            app.set_manual_preset_idx(0);
             app.set_max_payload(true);
             app.set_block_quic(true);
             app.set_use_public_dns(false);
@@ -862,7 +1071,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Run diagnostics (Logs screen): step-by-step DNS -> TCP -> TLS -> HTTP with bypass OFF and ON
+    // Run diagnostics (Logs screen)
     let diag_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<DiagMsg>>>> =
         Rc::new(RefCell::new(None));
     let diag_was_running = Rc::new(Cell::new(false));
@@ -907,7 +1116,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .collect();
 
                         if !cfg!(feature = "preview") && !is_user_admin() {
-                            // Cannot start GoodbyeDPI without elevation; synthesize skipped ON entries
                             let skipped: Vec<SiteDiagnostic> = sites
                                 .iter()
                                 .map(|s| SiteDiagnostic {
@@ -931,6 +1139,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             return;
                         }
 
+                        if !cfg!(feature = "preview") {
+                            let _ = ensure_vendor_ready();
+                        }
+
                         if let Err(e) = be.borrow_mut().start(&strat) {
                             logs.borrow_mut()
                                 .push(format!("Diagnostics failed to start bypass: {e}"));
@@ -944,7 +1156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let (tx, rx) = std::sync::mpsc::channel();
                         *d_rx.borrow_mut() = Some(rx);
                         std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(350));
+                            std::thread::sleep(Duration::from_millis(1500));
                             let on_res = diagnose_sites_batch(&sites, Duration::from_secs(4));
                             let _ = tx.send(DiagMsg::OnDone(on_res));
                         });
@@ -986,10 +1198,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         {
                             let mut logs_b = logs.borrow_mut();
-                            logs_b.push(format!(
-                                "Diagnostics finished (flags: {}, QUIC block: {})",
-                                report.active_flags, report.quic_blocked
-                            ));
                             for line in plain.lines().filter(|l| !l.trim().is_empty()) {
                                 logs_b.push(line.to_owned());
                             }
@@ -1050,7 +1258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Logs copy & export (includes full DiagnosticsReport when available)
+    // Logs copy & export
     let build_export_text = {
         let logs = Rc::clone(&logs_rc);
         let d_rep = Rc::clone(&last_diag_report);
@@ -1142,24 +1350,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut ops = WindowsSetupOps;
                 match install_atomic(&mut ops, &req) {
                     Ok(installed_exe) => {
-                        if let Some(src_dir) = exe.parent() {
-                            let src_vendor = src_dir.join("vendor");
-                            let dst_vendor = target.join("vendor");
-                            if src_vendor.exists() {
-                                let _ = std::fs::create_dir_all(&dst_vendor);
-                                for f in [
-                                    "goodbyedpi.exe",
-                                    "WinDivert.dll",
-                                    "WinDivert64.sys",
-                                    "LICENSE-GoodbyeDPI.txt",
-                                    "LICENSE-WinDivert.txt",
-                                    "NOTICE.txt",
-                                ] {
-                                    let sf = src_vendor.join(f);
-                                    if sf.exists() {
-                                        let _ = std::fs::copy(&sf, dst_vendor.join(f));
-                                    }
-                                }
+                        let dst_vendor = target.join("vendor");
+                        let _ = ensure_embedded_vendor_files(
+                            &dst_vendor,
+                            EMBEDDED_GOODBYEDPI_EXE,
+                            EMBEDDED_WINDIVERT_DLL,
+                            EMBEDDED_WINDIVERT_SYS,
+                        );
+                        for (name, bytes) in [
+                            ("LICENSE-GoodbyeDPI.txt", EMBEDDED_LICENSE_GDPI),
+                            ("LICENSE-WinDivert.txt", EMBEDDED_LICENSE_WD),
+                            ("NOTICE.txt", EMBEDDED_NOTICE),
+                        ] {
+                            if !bytes.is_empty() {
+                                let _ = std::fs::write(dst_vendor.join(name), bytes);
                             }
                         }
 
@@ -1189,6 +1393,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg_b.install_mode = InstallMode::Portable;
                 cfg_b.autostart = false;
                 let _ = cfg_b.save(&config_path(&cfg_b));
+                let _ = ensure_vendor_ready();
                 app.set_is_installed(false);
                 app.set_autostart(false);
                 app.set_current_page(SharedString::from("home"));
@@ -1201,7 +1406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    // Auto-tune preset ladder stepper (restarts GoodbyeDPI with next preset until real HTTPS passes)
+    // Auto-tune TTL stepper (exact Sidestep 1500ms settle + verify goodbyedpi stayed alive + probe)
     let ttl_timer = slint::Timer::default();
     let ttl_probe_busy = Rc::new(AtomicBool::new(false));
     let ttl_rx: Rc<RefCell<Option<std::sync::mpsc::Receiver<Vec<HealthCheckResult>>>>> =
@@ -1211,6 +1416,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
         let logs = Rc::clone(&logs_rc);
+        let cfg_rc = Rc::clone(&config_rc);
         let busy = Rc::clone(&ttl_probe_busy);
         let rx_cell = Rc::clone(&ttl_rx);
         let d_run = Rc::clone(&diag_running);
@@ -1235,19 +1441,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(results) = finished_results {
                     *rx_cell.borrow_mut() = None;
                     busy.store(false, Ordering::SeqCst);
+
+                    // Verify goodbyedpi stayed alive before trusting the probe result (Sidestep check)
+                    if let Some(exit_msg) = be.borrow_mut().poll_exited() {
+                        logs.borrow_mut().push(exit_msg);
+                    }
+
                     let mut mgr_b = mgr.borrow_mut();
                     mgr_b.health.apply_results(&results);
                     let overall = mgr_b.health.overall_status();
                     if let Some(next_strat) = mgr_b.on_ttl_result(overall) {
-                        let _ = be.borrow_mut().apply(&next_strat);
+                        if matches!(mgr_b.state, AppState::On) {
+                            // Already running the winning strategy — save to config without restarting
+                            let mut cfg_b = cfg_rc.borrow_mut();
+                            cfg_b.strategy = next_strat.clone();
+                            let _ = cfg_b.save(&config_path(&cfg_b));
+                        } else {
+                            let _ = be.borrow_mut().apply(&next_strat);
+                        }
                     }
                     let msg = match mgr_b.state {
                         AppState::On => format!(
-                            "Auto-tune succeeded: {}",
+                            "Auto-tune passed and saved: {}",
                             format_active_flags(&mgr_b.strategy)
                         ),
                         AppState::Searching => format!(
-                            "Preset probe -> {:?}; trying {}",
+                            "TTL probe -> {:?}; trying {}",
                             overall,
                             format_active_flags(&mgr_b.strategy)
                         ),
@@ -1272,8 +1491,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let (tx, rx) = std::sync::mpsc::channel::<Vec<HealthCheckResult>>();
                     *rx_cell.borrow_mut() = Some(rx);
                     std::thread::spawn(move || {
-                        // Allow restarted goodbyedpi.exe time to initialize WinDivert
-                        std::thread::sleep(Duration::from_millis(350));
+                        // Sidestep tune_worker waits 1500ms after restarting goodbyedpi before probing
+                        std::thread::sleep(Duration::from_millis(1500));
                         let res = probe_sites_real(&sites, Duration::from_secs(4));
                         let _ = tx.send(res);
                     });
@@ -1282,16 +1501,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Periodic health check timer (non-blocking parallel real HTTPS probes)
+    // Periodic health check timer (Sidestep default 90s while On)
     let timer = slint::Timer::default();
     {
         let mgr = Rc::clone(&state_mgr);
         let be = Rc::clone(&backend);
         let h_rx = Rc::clone(&health_rx);
         let d_run = Rc::clone(&diag_running);
-        let interval = Duration::from_secs(cfg.check_interval_secs.max(10));
+        let interval = Duration::from_secs(cfg.check_interval_secs.max(15));
         timer.start(slint::TimerMode::Repeated, interval, move || {
-            if d_run.get() || !be.borrow().is_running() || mgr.borrow().state == AppState::Searching
+            if d_run.get()
+                || !be.borrow().is_running()
+                || !be.borrow().is_confirmed()
+                || mgr.borrow().state == AppState::Searching
             {
                 return;
             }
@@ -1312,6 +1534,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = tx.send(results);
             });
         });
+    }
+
+    // Automatically turn on if relaunched elevated via --turn-on or auto_enable_on_launch (when admin)
+    if (auto_turn_on_arg || (cfg.auto_enable_on_launch && !first_run && is_user_admin()))
+        && !app.get_driver_damaged()
+    {
+        app.invoke_toggle_bypass();
     }
 
     app.run()?;
